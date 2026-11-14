@@ -1,7 +1,7 @@
-use crate::data::{Frame, Handshake, Packet, PacketKind};
+use crate::data::{Frame, Packet, PacketKind};
 use crate::protocol::{read_frame, write_frame};
 use core::state::{self, State};
-use std::io::{self, Write};
+use std::io;
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::thread;
 use std::time::Duration;
@@ -71,33 +71,9 @@ pub fn init_gossip(self_addr: SocketAddr, node_id: u64) {
     thread::sleep(RETRY_PAUSE);
 }
 
-/// Сторона, которая подключилась к пиру: шлём HELLO, ждём HELLO, дальше сессия.
-fn outgoing_session(mut stream: TcpStream, node_id: u64, remote: SocketAddr) -> io::Result<()> {
+/// Сторона, которая подключилась к пиру: сразу сессия, handshake — пакетами.
+fn outgoing_session(stream: TcpStream, node_id: u64, remote: SocketAddr) -> io::Result<()> {
     stream.set_nodelay(true)?;
-
-    // короткие таймауты на handshake
-    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
-    stream.set_write_timeout(Some(Duration::from_secs(5)))?;
-
-    write_frame(&mut stream, &Frame::handshake(node_id))?;
-    stream.flush()?;
-
-    // handshake взаимный: ждём HELLO в ответ
-    match read_frame(&mut stream)? {
-        Some(frame) => {
-            let hs = Handshake::try_from(frame)?;
-            println!(
-                "[<] handshake from {} (origin={:016x}, seq={})",
-                remote, hs.node_id, hs.seq
-            );
-        }
-        None => {
-            eprintln!("[-] {} closed before handshake", remote);
-            return Ok(());
-        }
-    }
-
-    // после handshake — обычные таймауты
     stream.set_read_timeout(Some(Duration::from_secs(60)))?;
     stream.set_write_timeout(Some(Duration::from_secs(30)))?;
 
@@ -120,38 +96,33 @@ fn run_session(mut stream: TcpStream, node_id: u64, remote: SocketAddr) -> io::R
 }
 
 /// Читает пакеты, пока пир не закроет соединение.
+/// Порядок: prehandshake -> handshake -> sync; статус 0x1 -> 0x2 -> 0x3.
 fn session_reader(stream: &mut TcpStream, remote: SocketAddr) -> io::Result<()> {
     while let Some(frame) = read_frame(stream)? {
         let packet = Packet::decode(&frame.payload)?;
         match packet.kind {
             PacketKind::PreHandShake => {
-                println!("[<] Heartbeat packet");
-                state::with_net_state_mut(|st| {
-                    st.status += 0x1;
-                })
+                println!("[<] prehandshake from {:016x} ({})", frame.origin, remote);
+                state::with_net_state_mut(|st| st.status = 0x2);
             }
             PacketKind::Handshake => {
-                println!("[<] Handshake packet");
-                state::with_net_state_mut(|st| {
-                    st.status += 0x1;
-                })
+                println!("[<] handshake from {:016x} ({})", frame.origin, remote);
+                state::with_net_state_mut(|st| st.status = 0x3);
             }
             PacketKind::Sync => {
-                println!("[<] Sync packet");
+                println!(
+                    "[<] sync from {:016x} ({}): {} bytes",
+                    frame.origin,
+                    remote,
+                    packet.data.len()
+                );
             }
         }
-        println!(
-            "[<] packet from {:016x} ({}): {:?}, {} bytes",
-            frame.origin,
-            remote,
-            packet.kind,
-            packet.data.len()
-        );
     }
     Ok(())
 }
 
-/// Бесконечно шлёт heartbeat-пакеты, пока сокет жив.
+/// Шлёт пакет по текущему статусу: 0x1 prehandshake, 0x2 handshake, 0x3 sync.
 /// Выходит с ошибкой, когда пир недоступен.
 fn packet_loop(stream: &mut TcpStream, node_id: u64) -> io::Result<()> {
     let mut seq = 1;
@@ -165,8 +136,14 @@ fn packet_loop(stream: &mut TcpStream, node_id: u64) -> io::Result<()> {
                 seq += 1;
             }
             0x2 => {
-                let state: State = state::with_state(|st| *st);
-                let packet = Packet::handshake(state);
+                let st: State = state::with_state(|st| *st);
+                let packet = Packet::handshake(st);
+                write_frame(stream, &Frame::new(node_id, seq, packet.encode()))?;
+                seq += 1;
+            }
+            0x3 => {
+                let st: State = state::with_state(|st| *st);
+                let packet = Packet::sync(st);
                 write_frame(stream, &Frame::new(node_id, seq, packet.encode()))?;
                 seq += 1;
             }
@@ -196,27 +173,8 @@ pub fn start_listener(addr: SocketAddr, node_id: u64) -> io::Result<()> {
     Ok(())
 }
 
-fn handle_connection(mut s: TcpStream, node_id: u64) -> io::Result<()> {
+fn handle_connection(s: TcpStream, node_id: u64) -> io::Result<()> {
     let remote = s.peer_addr()?;
-
-    // первый кадр соединения — handshake
-    let hs = match read_frame(&mut s)? {
-        Some(frame) => Handshake::try_from(frame)?,
-        None => {
-            eprintln!("[-] {} closed before handshake", remote);
-            return Ok(());
-        }
-    };
-    println!(
-        "[<] handshake from {} (origin={:016x}, seq={})",
-        remote, hs.node_id, hs.seq
-    );
-
-    // отвечаем своим HELLO — handshake взаимный
-    write_frame(&mut s, &Frame::handshake(node_id))?;
-    s.flush()?;
-
-    // после handshake — обычные таймауты
     s.set_read_timeout(Some(Duration::from_secs(60)))?;
     s.set_write_timeout(Some(Duration::from_secs(30)))?;
 

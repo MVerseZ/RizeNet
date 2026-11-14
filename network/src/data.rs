@@ -5,9 +5,6 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use core::state::State;
 
-/// Маркер первого кадра соединения.
-pub const HELLO: &[u8] = b"HELLO";
-
 /// Кадр — единица обмена по сети.
 /// Заголовок на wire: `[origin u64][seq u64][payload_len u32]`, далее payload.
 #[derive(Debug, Clone)]
@@ -28,25 +25,6 @@ impl Frame {
             payload: payload.into(),
         }
     }
-
-    /// Первый кадр нового соединения: представляемся пиру.
-    pub fn handshake(node_id: u64) -> Self {
-        Self::new(node_id, 0, HELLO.to_vec())
-    }
-
-    pub fn is_handshake(&self) -> bool {
-        self.payload == HELLO
-    }
-}
-
-/// Handshake — первое сообщение новому пиру.
-#[derive(Debug)]
-pub struct Handshake {
-    pub node_id: u64,
-    pub seq: u64,
-    /// резерв под SHA-256; пока не считается
-    #[allow(dead_code)]
-    pub checksum: [u8; 32],
 }
 
 /// Request — кадр с запросом или данными от пира.
@@ -72,40 +50,10 @@ pub struct Response {
     pub payload: Vec<u8>,
 }
 
-impl TryFrom<Frame> for Handshake {
-    type Error = io::Error;
-
-    fn try_from(frame: Frame) -> Result<Self, Self::Error> {
-        if !frame.is_handshake() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "кадр не является handshake",
-            ));
-        }
-        Ok(Self {
-            node_id: frame.origin,
-            seq: frame.seq,
-            checksum: [0; 32],
-        })
-    }
-}
-
-impl From<Handshake> for Frame {
-    fn from(h: Handshake) -> Self {
-        Frame::new(h.node_id, h.seq, HELLO.to_vec())
-    }
-}
-
 impl TryFrom<Frame> for Request {
     type Error = io::Error;
 
     fn try_from(frame: Frame) -> Result<Self, Self::Error> {
-        if frame.is_handshake() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "ожидался запрос, получен handshake",
-            ));
-        }
         Ok(Self {
             node_id: frame.origin,
             seq: frame.seq,
@@ -177,6 +125,10 @@ impl Packet {
 
     pub fn handshake(st: State) -> Self {
         Self::new(PacketKind::Handshake, st.to_vec())
+    }
+
+    pub fn sync(st: State) -> Self {
+        Self::new(PacketKind::Sync, st.to_vec())
     }
 
     pub fn encode(&self) -> Vec<u8> {
