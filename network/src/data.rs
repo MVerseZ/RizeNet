@@ -3,6 +3,8 @@
 use std::io;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use core::state::State;
+
 /// Маркер первого кадра соединения.
 pub const HELLO: &[u8] = b"HELLO";
 
@@ -152,7 +154,9 @@ pub struct Packet {
 #[repr(u8)]
 pub enum PacketKind {
     /// keep-alive, чтобы соединение не разрывалось; data = UNIX-time (u64 BE)
-    Heartbeat = 0x01,
+    PreHandShake = 0x01,
+    Handshake = 0x02,
+    Sync = 0x03,
 }
 
 impl Packet {
@@ -163,12 +167,16 @@ impl Packet {
         }
     }
 
-    pub fn heartbeat() -> Self {
+    pub fn pre_handshake() -> Self {
         let ts = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_secs();
-        Self::new(PacketKind::Heartbeat, ts.to_be_bytes().to_vec())
+        Self::new(PacketKind::PreHandShake, ts.to_be_bytes().to_vec())
+    }
+
+    pub fn handshake(st: State) -> Self {
+        Self::new(PacketKind::Handshake, st.to_vec())
     }
 
     pub fn encode(&self) -> Vec<u8> {
@@ -183,7 +191,9 @@ impl Packet {
             .split_first()
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "пустой payload пакета"))?;
         let kind = match kind_byte {
-            0x01 => PacketKind::Heartbeat,
+            0x01 => PacketKind::PreHandShake,
+            0x02 => PacketKind::Handshake,
+            0x03 => PacketKind::Sync,
             other => {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,

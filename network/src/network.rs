@@ -1,5 +1,6 @@
-use crate::data::{Frame, Handshake, Packet};
+use crate::data::{Frame, Handshake, Packet, PacketKind};
 use crate::protocol::{read_frame, write_frame};
+use core::state::{self, State};
 use std::io::{self, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::thread;
@@ -18,54 +19,56 @@ const CONNECT_ATTEMPTS: u32 = 3;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Как часто шлём пакет, пока соединение живо.
-const PACKET_INTERVAL: Duration = Duration::from_secs(5);
+const PACKET_INTERVAL: Duration = Duration::from_millis(500);
 
 /// Пауза между проходами по списку узлов.
-const RETRY_PAUSE: Duration = Duration::from_secs(5);
+const RETRY_PAUSE: Duration = Duration::from_secs(1);
 
-pub fn init_gossip(self_addr: SocketAddr, node_id: u64) -> io::Result<()> {
+pub fn init_gossip(self_addr: SocketAddr, node_id: u64) {
     println!(
         "[*] init gossip with address {} and node id {}",
         self_addr, node_id
     );
 
-    loop {
-        let mut last_err: Option<io::Error> = None;
+    state::with_state(|st| {
+        println!("[*] current state <chain_id:{}>", st.chain_id);
+    });
 
-        for (ip, port) in GOSSIP_ENDPOINTS {
-            let addr = SocketAddr::from((ip, port));
-            if addr == self_addr {
-                continue;
-            }
+    let mut last_err: Option<io::Error> = None;
 
-            for attempt in 1..=CONNECT_ATTEMPTS {
-                match TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT) {
-                    Ok(stream) => {
-                        // сессия живёт, пока живо соединение
-                        if let Err(e) = outgoing_session(stream, node_id, addr) {
-                            eprintln!("[!] session with {}: {}", addr, e);
-                        }
-                        break;
+    for (ip, port) in GOSSIP_ENDPOINTS {
+        let addr = SocketAddr::from((ip, port));
+        if addr == self_addr {
+            continue;
+        }
+
+        for attempt in 1..=CONNECT_ATTEMPTS {
+            match TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT) {
+                Ok(stream) => {
+                    // сессия живёт, пока живо соединение
+                    if let Err(e) = outgoing_session(stream, node_id, addr) {
+                        eprintln!("[!] session with {}: {}", addr, e);
                     }
-                    Err(e) => {
-                        eprintln!(
-                            "[!] attempt {}/{} to {}: {}",
-                            attempt, CONNECT_ATTEMPTS, addr, e
-                        );
-                        last_err = Some(e);
-                        if attempt < CONNECT_ATTEMPTS {
-                            thread::sleep(Duration::from_millis(500 * (1u64 << (attempt - 1))));
-                        }
+                    break;
+                }
+                Err(e) => {
+                    eprintln!(
+                        "[!] attempt {}/{} to {}: {}",
+                        attempt, CONNECT_ATTEMPTS, addr, e
+                    );
+                    last_err = Some(e);
+                    if attempt < CONNECT_ATTEMPTS {
+                        thread::sleep(Duration::from_millis(500 * (1u64 << (attempt - 1))));
                     }
                 }
             }
         }
-
-        if let Some(e) = last_err {
-            eprintln!("[!] gossip: all nodes unreachable, last error: {}", e);
-        }
-        thread::sleep(RETRY_PAUSE);
     }
+
+    if let Some(e) = last_err {
+        eprintln!("[!] gossip: all nodes unreachable, last error: {}", e);
+    }
+    thread::sleep(RETRY_PAUSE);
 }
 
 /// Сторона, которая подключилась к пиру: шлём HELLO, ждём HELLO, дальше сессия.
@@ -120,6 +123,23 @@ fn run_session(mut stream: TcpStream, node_id: u64, remote: SocketAddr) -> io::R
 fn session_reader(stream: &mut TcpStream, remote: SocketAddr) -> io::Result<()> {
     while let Some(frame) = read_frame(stream)? {
         let packet = Packet::decode(&frame.payload)?;
+        match packet.kind {
+            PacketKind::PreHandShake => {
+                println!("[<] Heartbeat packet");
+                state::with_net_state_mut(|st| {
+                    st.status += 0x1;
+                })
+            }
+            PacketKind::Handshake => {
+                println!("[<] Handshake packet");
+                state::with_net_state_mut(|st| {
+                    st.status += 0x1;
+                })
+            }
+            PacketKind::Sync => {
+                println!("[<] Sync packet");
+            }
+        }
         println!(
             "[<] packet from {:016x} ({}): {:?}, {} bytes",
             frame.origin,
@@ -136,9 +156,23 @@ fn session_reader(stream: &mut TcpStream, remote: SocketAddr) -> io::Result<()> 
 fn packet_loop(stream: &mut TcpStream, node_id: u64) -> io::Result<()> {
     let mut seq = 1;
     loop {
-        let packet = Packet::heartbeat();
-        write_frame(stream, &Frame::new(node_id, seq, packet.encode()))?;
-        seq += 1;
+        let status = state::with_net_state(|st| st.status);
+
+        match status {
+            0x1 => {
+                let packet = Packet::pre_handshake();
+                write_frame(stream, &Frame::new(node_id, seq, packet.encode()))?;
+                seq += 1;
+            }
+            0x2 => {
+                let state: State = state::with_state(|st| *st);
+                let packet = Packet::handshake(state);
+                write_frame(stream, &Frame::new(node_id, seq, packet.encode()))?;
+                seq += 1;
+            }
+            _ => {}
+        }
+
         thread::sleep(PACKET_INTERVAL);
     }
 }
