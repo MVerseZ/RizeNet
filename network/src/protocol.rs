@@ -98,3 +98,86 @@ pub(crate) fn hex_to_bytes(s: &str) -> Result<Vec<u8>, String> {
         })
         .collect()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+
+    /// Пара соединённых сокетов на loopback.
+    fn tcp_pair() -> (TcpStream, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = TcpStream::connect(addr).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        (client, server)
+    }
+
+    #[test]
+    fn write_then_read_roundtrip() {
+        let (mut client, mut server) = tcp_pair();
+        let frame = Frame::new(0xDEAD_BEEF, 42, b"hello rizeNet".to_vec());
+
+        write_frame(&mut client, &frame).unwrap();
+        let got = read_frame(&mut server).unwrap().expect("фрейм должен быть");
+
+        assert_eq!(got.origin, 0xDEAD_BEEF);
+        assert_eq!(got.seq, 42);
+        assert_eq!(got.payload, b"hello rizeNet");
+    }
+
+    #[test]
+    fn empty_payload_roundtrip() {
+        let (mut client, mut server) = tcp_pair();
+        write_frame(&mut client, &Frame::new(1, 1, Vec::new())).unwrap();
+
+        let got = read_frame(&mut server).unwrap().unwrap();
+        assert!(got.payload.is_empty());
+    }
+
+    #[test]
+    fn read_frame_returns_none_on_clean_eof() {
+        let (client, mut server) = tcp_pair();
+        drop(client); // пир закрыл соединение до заголовка
+        assert!(read_frame(&mut server).unwrap().is_none());
+    }
+
+    #[test]
+    fn read_frame_rejects_oversized_payload_len() {
+        let (mut client, mut server) = tcp_pair();
+        // заголовок с len > MAX_PAYLOAD, сам payload не шлём
+        let mut header = Vec::new();
+        header.extend_from_slice(&1u64.to_be_bytes());
+        header.extend_from_slice(&1u64.to_be_bytes());
+        header.extend_from_slice(&((MAX_PAYLOAD as u32) + 1).to_be_bytes());
+        client.write_all(&header).unwrap();
+
+        let err = read_frame(&mut server).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn write_frame_rejects_oversized_payload() {
+        let (mut client, _server) = tcp_pair();
+        let frame = Frame::new(1, 1, vec![0u8; MAX_PAYLOAD + 1]);
+        let err = write_frame(&mut client, &frame).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn hexdump_formats_rows() {
+        let dump = hexdump(b"AB");
+        assert!(dump.contains("41 42"));
+        assert!(dump.contains("|AB|"));
+    }
+
+    #[test]
+    fn hex_to_bytes_parses_with_whitespace() {
+        assert_eq!(
+            hex_to_bytes("de ad be ef").unwrap(),
+            vec![0xde, 0xad, 0xbe, 0xef]
+        );
+        assert!(hex_to_bytes("abc").is_err()); // нечётная длина
+        assert!(hex_to_bytes("zz").is_err()); // не hex
+    }
+}

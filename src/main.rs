@@ -45,7 +45,7 @@ fn main() -> io::Result<()> {
     let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), port);
 
     core::state::init(CHAIN_ID);
-    core::state::init_network_state(0x1);
+    core::state::init_network_state(core::state::STATUS_PREHANDSHAKE);
 
     thread::spawn(move || start_listener(addr, node_id));
     thread::spawn(move || init_gossip(addr, node_id));

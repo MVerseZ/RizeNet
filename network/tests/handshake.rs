@@ -1,0 +1,114 @@
+//! Сквозной тест handshake: реальный listener + клиент по TCP.
+//! Проверяет автомат статусов 0x1 -> 0x2 -> 0x3 на стороне сервера.
+
+use std::io::{Read, Write};
+use std::net::TcpStream;
+use std::time::Duration;
+
+const SERVER_ID: u64 = 0xAAAA;
+const CLIENT_ID: u64 = 0xBBBB;
+
+/// Читает один фрейм: [origin u64][seq u64][len u32][payload].
+fn read_frame(stream: &mut TcpStream) -> Option<(u64, Vec<u8>)> {
+    let mut header = [0u8; 20];
+    stream.read_exact(&mut header).ok()?;
+    let origin = u64::from_be_bytes(header[0..8].try_into().unwrap());
+    let len = u32::from_be_bytes(header[16..20].try_into().unwrap()) as usize;
+    let mut payload = vec![0u8; len];
+    stream.read_exact(&mut payload).ok()?;
+    Some((origin, payload))
+}
+
+/// Шлёт пакет `[kind][data]` внутри фрейма.
+fn write_packet(stream: &mut TcpStream, seq: u64, kind: u8, data: &[u8]) {
+    let mut buf = Vec::new();
+    buf.extend_from_slice(&CLIENT_ID.to_be_bytes());
+    buf.extend_from_slice(&seq.to_be_bytes());
+    buf.extend_from_slice(&((1 + data.len()) as u32).to_be_bytes());
+    buf.push(kind);
+    buf.extend_from_slice(data);
+    stream.write_all(&buf).unwrap();
+}
+
+/// Читает фреймы, пока не встретится пакет нужного типа, и возвращает его payload.
+/// Пропускает возможные «хвосты» предыдущей стадии, уже ушедшие в сокет.
+fn read_until_kind(stream: &mut TcpStream, want: u8) -> Vec<u8> {
+    for _ in 0..20 {
+        let (origin, payload) = read_frame(stream).expect("фрейм от сервера");
+        assert_eq!(origin, SERVER_ID);
+        assert!(!payload.is_empty());
+        if payload[0] == want {
+            return payload;
+        }
+    }
+    panic!("не дождались пакета kind=0x{want:02x}");
+}
+
+#[test]
+fn handshake_progresses_to_sync() {
+    core::state::init(1);
+    core::state::init_network_state(core::state::STATUS_PREHANDSHAKE);
+
+    // берём свободный порт
+    let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = probe.local_addr().unwrap();
+    drop(probe);
+
+    std::thread::spawn(move || network::start_listener(addr, SERVER_ID));
+    std::thread::sleep(Duration::from_millis(200));
+
+    let mut client = TcpStream::connect(addr).unwrap();
+    client
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+
+    // статус 0x1: сервер шлёт prehandshake
+    read_until_kind(&mut client, 0x01);
+
+    // отвечаем prehandshake -> статус 0x2, сервер шлёт handshake
+    write_packet(&mut client, 1, 0x01, &0u64.to_be_bytes());
+    read_until_kind(&mut client, 0x02);
+    assert_eq!(
+        core::state::with_net_state(|st| st.status),
+        core::state::STATUS_HANDSHAKE
+    );
+
+    // отвечаем handshake -> статус 0x3, сервер шлёт sync
+    write_packet(&mut client, 2, 0x02, &1u32.to_be_bytes());
+    read_until_kind(&mut client, 0x03);
+    assert_eq!(
+        core::state::with_net_state(|st| st.status),
+        core::state::STATUS_SYNC
+    );
+
+    // отвечаем sync -> статус 0x4 (online), сервер шлёт ping
+    write_packet(&mut client, 3, 0x03, &1u32.to_be_bytes());
+    let ping = read_until_kind(&mut client, 0x04);
+    assert_eq!(
+        core::state::with_net_state(|st| st.status),
+        core::state::STATUS_ONLINE
+    );
+
+    // ping несёт 8-байтовый nonce; отвечаем pong с тем же nonce
+    let nonce = u64::from_be_bytes(ping[1..9].try_into().unwrap());
+    write_packet(&mut client, 4, 0x05, &nonce.to_be_bytes());
+
+    // запрашиваем пиров -> сервер отвечает списком
+    write_packet(&mut client, 5, 0x06, &[]);
+    let peers = read_until_kind(&mut client, 0x07);
+    let count = peers[1] as usize;
+    assert_eq!(peers.len(), 2 + count * 6);
+    let entries: Vec<(String, u16)> = peers[2..]
+        .chunks_exact(6)
+        .map(|c| {
+            (
+                format!("{}.{}.{}.{}", c[0], c[1], c[2], c[3]),
+                u16::from_be_bytes([c[4], c[5]]),
+            )
+        })
+        .collect();
+    assert!(
+        entries.contains(&("127.0.0.1".to_string(), 9091)),
+        "в списке пиров нет 127.0.0.1:9091: {entries:?}"
+    );
+}

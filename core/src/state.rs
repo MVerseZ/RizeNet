@@ -17,6 +17,13 @@ pub struct NetState {
     pub status: u8,
 }
 
+/// Статусы сетевого автомата. Переходы только вперёд:
+/// PREHANDSHAKE -> HANDSHAKE -> SYNC -> ONLINE.
+pub const STATUS_PREHANDSHAKE: u8 = 0x1;
+pub const STATUS_HANDSHAKE: u8 = 0x2;
+pub const STATUS_SYNC: u8 = 0x3;
+pub const STATUS_ONLINE: u8 = 0x4;
+
 static STATE: OnceLock<RwLock<State>> = OnceLock::new();
 
 pub fn init(chain: u32) {
@@ -65,4 +72,40 @@ pub fn with_net_state_mut<R>(f: impl FnOnce(&mut NetState) -> R) -> R {
         .write()
         .unwrap();
     f(&mut guard)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Глобальные OnceLock живут на весь тестовый процесс, поэтому
+    // каждый статик инициализируется ровно в одном тесте.
+
+    #[test]
+    fn state_init_and_read() {
+        init(7);
+        assert_eq!(with_state(|st| st.chain_id), 7);
+    }
+
+    #[test]
+    fn state_to_vec_is_big_endian_chain_id() {
+        let st = State { chain_id: 0x0102_0304 };
+        assert_eq!(st.to_vec(), vec![0x01, 0x02, 0x03, 0x04]);
+    }
+
+    #[test]
+    fn net_state_read_and_mutate() {
+        init_network_state(0x1);
+        assert_eq!(with_net_state(|st| st.status), 0x1);
+
+        with_net_state_mut(|st| st.status = 0x3);
+        assert_eq!(with_net_state(|st| st.status), 0x3);
+    }
+
+    #[test]
+    fn statuses_are_ordered_forward() {
+        assert!(STATUS_PREHANDSHAKE < STATUS_HANDSHAKE);
+        assert!(STATUS_HANDSHAKE < STATUS_SYNC);
+        assert!(STATUS_SYNC < STATUS_ONLINE);
+    }
 }
