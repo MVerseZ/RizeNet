@@ -20,6 +20,14 @@ const GOSSIP_ENDPOINTS: [(Ipv4Addr, u16); 2] = [
 const CONNECT_ATTEMPTS: u32 = 3;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 
+/// Известные gossip-узлы как список адресов.
+pub fn known_peers() -> Vec<SocketAddr> {
+    GOSSIP_ENDPOINTS
+        .iter()
+        .map(|(ip, port)| SocketAddr::from((*ip, *port)))
+        .collect()
+}
+
 /// Как часто шлём пакет, пока соединение живо.
 const PACKET_INTERVAL: Duration = Duration::from_millis(500);
 
@@ -168,11 +176,7 @@ fn session_reader(
             }
             PacketKind::GetPeers => {
                 println!("[<] get_peers from {:016x} ({})", frame.origin, remote);
-                let known: Vec<SocketAddr> = GOSSIP_ENDPOINTS
-                    .iter()
-                    .map(|(ip, port)| SocketAddr::from((*ip, *port)))
-                    .collect();
-                send_packet(writer, node_id, seq, &Packet::peers(&known))?;
+                send_packet(writer, node_id, seq, &Packet::peers(&known_peers()))?;
             }
             PacketKind::Peers => {
                 let peers = packet.peer_list()?;
