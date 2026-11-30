@@ -99,7 +99,9 @@ fn handshake_progresses_to_sync() {
     let count = peers[1] as usize;
     assert_eq!(peers.len(), 2 + count * 6);
     let entries: Vec<(String, u16)> = peers[2..]
-        .chunks_exact(6)
+        .as_chunks::<6>()
+        .0
+        .iter()
         .map(|c| {
             (
                 format!("{}.{}.{}.{}", c[0], c[1], c[2], c[3]),

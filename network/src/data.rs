@@ -185,15 +185,13 @@ impl Packet {
         if rest.len() != count as usize * 6 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                format!(
-                    "Peers: {} записей, но {} байт данных",
-                    count,
-                    rest.len()
-                ),
+                format!("Peers: {} записей, но {} байт данных", count, rest.len()),
             ));
         }
         Ok(rest
-            .chunks_exact(6)
+            .as_chunks::<6>()
+            .0
+            .iter()
             .map(|c| {
                 SocketAddr::V4(SocketAddrV4::new(
                     Ipv4Addr::new(c[0], c[1], c[2], c[3]),
@@ -214,7 +212,10 @@ impl Packet {
         let bytes: [u8; 8] = self.data.as_slice().try_into().map_err(|_| {
             io::Error::new(
                 io::ErrorKind::InvalidData,
-                format!("Ping/Pong: ожидается 8 байт nonce, получено {}", self.data.len()),
+                format!(
+                    "Ping/Pong: ожидается 8 байт nonce, получено {}",
+                    self.data.len()
+                ),
             )
         })?;
         Ok(u64::from_be_bytes(bytes))
@@ -389,7 +390,11 @@ mod tests {
         let packet = Packet::new(PacketKind::Peers, vec![2, 127, 0, 0, 1, 0x23, 0x83]);
         assert!(packet.peer_list().is_err());
         // пустой data
-        assert!(Packet::new(PacketKind::Peers, Vec::new()).peer_list().is_err());
+        assert!(
+            Packet::new(PacketKind::Peers, Vec::new())
+                .peer_list()
+                .is_err()
+        );
         // не тот kind
         assert!(Packet::get_peers().peer_list().is_err());
     }

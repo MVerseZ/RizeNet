@@ -24,6 +24,13 @@ pub const STATUS_HANDSHAKE: u8 = 0x2;
 pub const STATUS_SYNC: u8 = 0x3;
 pub const STATUS_ONLINE: u8 = 0x4;
 
+// порядок статусов проверяется на этапе компиляции
+const _: () = {
+    assert!(STATUS_PREHANDSHAKE < STATUS_HANDSHAKE);
+    assert!(STATUS_HANDSHAKE < STATUS_SYNC);
+    assert!(STATUS_SYNC < STATUS_ONLINE);
+};
+
 static STATE: OnceLock<RwLock<State>> = OnceLock::new();
 
 pub fn init(chain: u32) {
@@ -89,7 +96,9 @@ mod tests {
 
     #[test]
     fn state_to_vec_is_big_endian_chain_id() {
-        let st = State { chain_id: 0x0102_0304 };
+        let st = State {
+            chain_id: 0x0102_0304,
+        };
         assert_eq!(st.to_vec(), vec![0x01, 0x02, 0x03, 0x04]);
     }
 
@@ -100,12 +109,5 @@ mod tests {
 
         with_net_state_mut(|st| st.status = 0x3);
         assert_eq!(with_net_state(|st| st.status), 0x3);
-    }
-
-    #[test]
-    fn statuses_are_ordered_forward() {
-        assert!(STATUS_PREHANDSHAKE < STATUS_HANDSHAKE);
-        assert!(STATUS_HANDSHAKE < STATUS_SYNC);
-        assert!(STATUS_SYNC < STATUS_ONLINE);
     }
 }

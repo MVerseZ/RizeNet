@@ -1,8 +1,6 @@
 use crate::data::{Frame, Packet, PacketKind};
 use crate::protocol::{read_frame, write_frame};
-use core::state::{
-    self, State, STATUS_HANDSHAKE, STATUS_ONLINE, STATUS_PREHANDSHAKE, STATUS_SYNC,
-};
+use core::state::{self, STATUS_HANDSHAKE, STATUS_ONLINE, STATUS_PREHANDSHAKE, STATUS_SYNC, State};
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicU64, Ordering};

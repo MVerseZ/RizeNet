@@ -49,5 +49,9 @@ fn main() -> io::Result<()> {
 
     thread::spawn(move || start_listener(addr, node_id));
     thread::spawn(move || init_gossip(addr, node_id));
-    loop {}
+
+    // главный поток просто ждёт рабочие потоки
+    loop {
+        thread::park();
+    }
 }
