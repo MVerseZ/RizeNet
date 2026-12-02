@@ -8,7 +8,11 @@ use std::sync::Once;
 use std::time::Duration;
 
 const SERVER_ID: u64 = 0xAAAA;
-const CLIENT_ID: u64 = 0xBBBB;
+// У каждого теста свой id клиента: реестр сессий глобален на процесс,
+// одинаковый id из параллельных тестов был бы отброшен как дубль.
+const CLIENT_A: u64 = 0xBBBB;
+const CLIENT_B: u64 = 0xCCCC;
+const CLIENT_C: u64 = 0xDDDD;
 
 /// Глобальные OnceLock на процесс: инициализируем один раз.
 fn setup() {
@@ -55,10 +59,10 @@ fn read_frame(stream: &mut TcpStream) -> Option<(u64, Vec<u8>)> {
     Some((origin, payload))
 }
 
-/// Шлёт пакет `[kind][data]` внутри фрейма.
-fn write_packet(stream: &mut TcpStream, seq: u64, kind: u8, data: &[u8]) {
+/// Шлёт пакет `[kind][data]` внутри фрейма от имени клиента `origin`.
+fn write_packet(stream: &mut TcpStream, origin: u64, seq: u64, kind: u8, data: &[u8]) {
     let mut buf = Vec::new();
-    buf.extend_from_slice(&CLIENT_ID.to_be_bytes());
+    buf.extend_from_slice(&origin.to_be_bytes());
     buf.extend_from_slice(&seq.to_be_bytes());
     buf.extend_from_slice(&((1 + data.len()) as u32).to_be_bytes());
     buf.push(kind);
@@ -90,23 +94,23 @@ fn handshake_progresses_to_sync() {
     read_until_kind(&mut client, 0x01);
 
     // отвечаем prehandshake -> статус 0x2, сервер шлёт handshake
-    write_packet(&mut client, 1, 0x01, &0u64.to_be_bytes());
+    write_packet(&mut client, CLIENT_A, 1, 0x01, &0u64.to_be_bytes());
     read_until_kind(&mut client, 0x02);
 
     // отвечаем handshake -> статус 0x3, сервер шлёт sync
-    write_packet(&mut client, 2, 0x02, &1u32.to_be_bytes());
+    write_packet(&mut client, CLIENT_A, 2, 0x02, &1u32.to_be_bytes());
     read_until_kind(&mut client, 0x03);
 
     // отвечаем sync -> статус 0x4 (online), сервер шлёт ping
-    write_packet(&mut client, 3, 0x03, &1u32.to_be_bytes());
+    write_packet(&mut client, CLIENT_A, 3, 0x03, &1u32.to_be_bytes());
     let ping = read_until_kind(&mut client, 0x04);
 
     // ping несёт 8-байтовый nonce; отвечаем pong с тем же nonce
     let nonce = u64::from_be_bytes(ping[1..9].try_into().unwrap());
-    write_packet(&mut client, 4, 0x05, &nonce.to_be_bytes());
+    write_packet(&mut client, CLIENT_A, 4, 0x05, &nonce.to_be_bytes());
 
     // запрашиваем пиров -> сервер отвечает списком
-    write_packet(&mut client, 5, 0x06, &[]);
+    write_packet(&mut client, CLIENT_A, 5, 0x06, &[]);
     let peers = read_until_kind(&mut client, 0x07);
     let count = peers[1] as usize;
     assert_eq!(peers.len(), 2 + count * 6);
@@ -137,11 +141,11 @@ fn second_connection_starts_own_handshake() {
     // клиент A проходит весь автомат до online
     let mut a = connect(addr);
     read_until_kind(&mut a, 0x01);
-    write_packet(&mut a, 1, 0x01, &0u64.to_be_bytes());
+    write_packet(&mut a, CLIENT_B, 1, 0x01, &0u64.to_be_bytes());
     read_until_kind(&mut a, 0x02);
-    write_packet(&mut a, 2, 0x02, &1u32.to_be_bytes());
+    write_packet(&mut a, CLIENT_B, 2, 0x02, &1u32.to_be_bytes());
     read_until_kind(&mut a, 0x03);
-    write_packet(&mut a, 3, 0x03, &1u32.to_be_bytes());
+    write_packet(&mut a, CLIENT_B, 3, 0x03, &1u32.to_be_bytes());
     read_until_kind(&mut a, 0x04);
 
     // клиент B подключается: сервер должен слать ему prehandshake (0x01),
@@ -168,11 +172,11 @@ fn wrong_chain_id_closes_connection() {
 
     // доходим до стадии handshake
     read_until_kind(&mut client, 0x01);
-    write_packet(&mut client, 1, 0x01, &0u64.to_be_bytes());
+    write_packet(&mut client, CLIENT_C, 1, 0x01, &0u64.to_be_bytes());
     read_until_kind(&mut client, 0x02);
 
     // шлём handshake с чужим chain_id (у сервера — 1)
-    write_packet(&mut client, 2, 0x02, &999u32.to_be_bytes());
+    write_packet(&mut client, CLIENT_C, 2, 0x02, &999u32.to_be_bytes());
 
     // сервер закрывает соединение; sync (0x03) прийти не должен
     while let Some((_, payload)) = read_frame(&mut client) {
