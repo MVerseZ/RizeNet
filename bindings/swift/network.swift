@@ -606,6 +606,14 @@ public protocol NodeProtocol: AnyObject, Sendable {
     func nodeId()  -> UInt64
     
     /**
+     * Отправляет текстовое сообщение пиру с node_id `to`.
+     * Сообщение идёт через mesh (ретрансляция промежуточными узлами).
+     * Возвращает число сессий, которым сообщение ушло с этого узла
+     * (0 — нет online-пиров).
+     */
+    func sendMessage(to: UInt64, text: String)  -> UInt32
+    
+    /**
      * Подписывает обработчик событий узла (соединения, online-пиры,
      * обнаруженные узлы и т.д.). Подписчик один: повторный вызов
      * заменяет предыдущий обработчик.
@@ -707,6 +715,23 @@ open func nodeId() -> UInt64  {
         uniffiCallStatus in
     uniffi_network_fn_method_node_node_id(
             self.uniffiCloneHandle(),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * Отправляет текстовое сообщение пиру с node_id `to`.
+     * Сообщение идёт через mesh (ретрансляция промежуточными узлами).
+     * Возвращает число сессий, которым сообщение ушло с этого узла
+     * (0 — нет online-пиров).
+     */
+open func sendMessage(to: UInt64, text: String) -> UInt32  {
+    return try!  FfiConverterUInt32.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_network_fn_method_node_send_message(
+            self.uniffiCloneHandle(),
+        FfiConverterUInt64.lower(to),
+        FfiConverterString.lower(text),uniffiCallStatus
     )
 })
 }
@@ -1024,6 +1049,11 @@ public enum NodeEvent: Equatable, Hashable {
      */
     case peersDiscovered(from: UInt64, addrs: [String]
     )
+    /**
+     * получено текстовое сообщение (from — node_id отправителя)
+     */
+    case messageReceived(from: UInt64, text: String
+    )
 
 
 
@@ -1067,6 +1097,9 @@ public struct FfiConverterTypeNodeEvent: FfiConverterRustBuffer {
         )
         
         case 8: return .peersDiscovered(from: try FfiConverterUInt64.read(from: &buf), addrs: try FfiConverterSequenceString.read(from: &buf)
+        )
+        
+        case 9: return .messageReceived(from: try FfiConverterUInt64.read(from: &buf), text: try FfiConverterString.read(from: &buf)
         )
         
         default: throw UniffiInternalError.unexpectedEnumCase
@@ -1120,6 +1153,12 @@ public struct FfiConverterTypeNodeEvent: FfiConverterRustBuffer {
             writeInt(&buf, Int32(8))
             FfiConverterUInt64.write(from, into: &buf)
             FfiConverterSequenceString.write(addrs, into: &buf)
+            
+        
+        case let .messageReceived(from,text):
+            writeInt(&buf, Int32(9))
+            FfiConverterUInt64.write(from, into: &buf)
+            FfiConverterString.write(text, into: &buf)
             
         }
     }
@@ -1326,6 +1365,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_network_checksum_method_node_node_id() != 44334) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_network_checksum_method_node_send_message() != 9287) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_network_checksum_method_node_set_listener() != 37354) {

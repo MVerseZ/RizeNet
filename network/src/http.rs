@@ -158,6 +158,23 @@ fn rpc_dispatch(body: &[u8]) -> String {
     }
 
     match request.method {
+        Some(method) if method == "sendMessage" => {
+            // params: {"to": <node_id u64>, "text": "<текст>"}
+            let to = request.params.get("to").and_then(Value::as_u64);
+            let text = request.params.get("text").and_then(Value::as_str);
+            match (to, text) {
+                (Some(to), Some(text)) => {
+                    let delivered = crate::network::send_message_to(to, text);
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {"delivered": delivered},
+                    })
+                    .to_string()
+                }
+                _ => rpc_error(id, -32602, "Invalid params: нужны to (u64) и text (string)"),
+            }
+        }
         Some(method) => {
             let result = json!({
                 "status": "ok",
@@ -272,5 +289,22 @@ mod tests {
             serde_json::from_str(&rpc_dispatch(br#"{"jsonrpc":"1.0","id":1,"method":"x"}"#))
                 .unwrap();
         assert_eq!(resp["error"]["code"], -32600);
+    }
+
+    #[test]
+    fn send_message_without_peers_delivers_zero() {
+        let body =
+            br#"{"jsonrpc":"2.0","id":5,"method":"sendMessage","params":{"to":42,"text":"hi"}}"#;
+        let resp: Value = serde_json::from_str(&rpc_dispatch(body)).unwrap();
+
+        assert_eq!(resp["id"], 5);
+        assert_eq!(resp["result"]["delivered"], 0);
+    }
+
+    #[test]
+    fn send_message_requires_to_and_text() {
+        let body = br#"{"jsonrpc":"2.0","id":6,"method":"sendMessage","params":{"text":"hi"}}"#;
+        let resp: Value = serde_json::from_str(&rpc_dispatch(body)).unwrap();
+        assert_eq!(resp["error"]["code"], -32602);
     }
 }

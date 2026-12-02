@@ -15,6 +15,7 @@ const SERVER_ID: u64 = 0xAAAA;
 const CLIENT_A: u64 = 0xBBBB;
 const CLIENT_B: u64 = 0xCCCC;
 const CLIENT_C: u64 = 0xDDDD;
+const CLIENT_D: u64 = 0xEEEE;
 
 /// Глобальные OnceLock на процесс: инициализируем один раз.
 fn setup() {
@@ -189,4 +190,40 @@ fn wrong_chain_id_closes_connection() {
         );
     }
     // EOF — соединение закрыто, ожидаемое поведение
+}
+
+/// Dead-пир сам подключается к нам и сообщает свой listen-порт
+/// в prehandshake — сервер оживляет его в таблице пиров.
+#[test]
+fn inbound_connection_revives_dead_peer() {
+    setup();
+    let addr = spawn_listener();
+
+    // «убиваем» пира 127.0.0.1:9091 (он есть в seed-списке setup)
+    let dead_addr: std::net::SocketAddr = "127.0.0.1:9091".parse().unwrap();
+    rize_core::peers::with_peers_mut(|t| {
+        for _ in 0..rize_core::peers::MAX_DIAL_ATTEMPTS {
+            t.dial_failed(&dead_addr);
+        }
+    });
+    assert!(
+        !rize_core::peers::with_peers(|t| t.candidates().contains(&dead_addr)),
+        "пир должен быть Dead"
+    );
+
+    // пир подключается к нам и в prehandshake сообщает порт 9091
+    let mut client = connect(addr);
+    read_until_kind(&mut client, 0x01);
+    let mut data = 0u64.to_be_bytes().to_vec(); // UNIX-time
+    data.extend_from_slice(&9091u16.to_be_bytes()); // listen-порт
+    write_packet(&mut client, CLIENT_D, 1, 0x01, &data);
+
+    // сервер оживляет пира
+    for _ in 0..20 {
+        if rize_core::peers::with_peers(|t| t.candidates().contains(&dead_addr)) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    panic!("Dead-пир не ожил после входящего prehandshake");
 }

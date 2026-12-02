@@ -284,6 +284,11 @@ int8_t uniffi_network_fn_method_node_is_running(uint64_t ptr, RustCallStatus *_N
 uint64_t uniffi_network_fn_method_node_node_id(uint64_t ptr, RustCallStatus *_Nonnull out_status
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_NETWORK_FN_METHOD_NODE_SEND_MESSAGE
+#define UNIFFI_FFIDEF_UNIFFI_NETWORK_FN_METHOD_NODE_SEND_MESSAGE
+uint32_t uniffi_network_fn_method_node_send_message(uint64_t ptr, uint64_t to, RustBuffer text, RustCallStatus *_Nonnull out_status
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_NETWORK_FN_METHOD_NODE_SET_LISTENER
 #define UNIFFI_FFIDEF_UNIFFI_NETWORK_FN_METHOD_NODE_SET_LISTENER
 void uniffi_network_fn_method_node_set_listener(uint64_t ptr, uint64_t listener, RustCallStatus *_Nonnull out_status
@@ -573,6 +578,12 @@ uint16_t uniffi_network_checksum_method_node_is_running(void
 #ifndef UNIFFI_FFIDEF_UNIFFI_NETWORK_CHECKSUM_METHOD_NODE_NODE_ID
 #define UNIFFI_FFIDEF_UNIFFI_NETWORK_CHECKSUM_METHOD_NODE_NODE_ID
 uint16_t uniffi_network_checksum_method_node_node_id(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_NETWORK_CHECKSUM_METHOD_NODE_SEND_MESSAGE
+#define UNIFFI_FFIDEF_UNIFFI_NETWORK_CHECKSUM_METHOD_NODE_SEND_MESSAGE
+uint16_t uniffi_network_checksum_method_node_send_message(void
     
 );
 #endif

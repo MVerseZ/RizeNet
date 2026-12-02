@@ -759,6 +759,8 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_network_checksum_method_node_node_id(
     ): Int
+    external fun uniffi_network_checksum_method_node_send_message(
+    ): Int
     external fun uniffi_network_checksum_method_node_set_listener(
     ): Int
     external fun uniffi_network_checksum_method_node_start(
@@ -801,6 +803,8 @@ internal object UniffiLib {
     ): Byte
     external fun uniffi_network_fn_method_node_node_id(`ptr`: Long,uniffi_out_err: Pointer, 
     ): Long
+    external fun uniffi_network_fn_method_node_send_message(`ptr`: Long,`to`: Long,`text`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): Int
     external fun uniffi_network_fn_method_node_set_listener(`ptr`: Long,`listener`: Long,uniffi_out_err: Pointer, 
     ): Unit
     external fun uniffi_network_fn_method_node_start(`ptr`: Long,uniffi_out_err: Pointer, 
@@ -932,6 +936,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_network_checksum_method_node_node_id() and 0xFFFF) != 44334) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_network_checksum_method_node_send_message() and 0xFFFF) != 9287) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_network_checksum_method_node_set_listener() and 0xFFFF) != 37354) {
@@ -1370,6 +1377,14 @@ public interface NodeInterface {
     fun `nodeId`(): kotlin.ULong
     
     /**
+     * Отправляет текстовое сообщение пиру с node_id `to`.
+     * Сообщение идёт через mesh (ретрансляция промежуточными узлами).
+     * Возвращает число сессий, которым сообщение ушло с этого узла
+     * (0 — нет online-пиров).
+     */
+    fun `sendMessage`(`to`: kotlin.ULong, `text`: kotlin.String): kotlin.UInt
+    
+    /**
      * Подписывает обработчик событий узла (соединения, online-пиры,
      * обнаруженные узлы и т.д.). Подписчик один: повторный вызов
      * заменяет предыдущий обработчик.
@@ -1532,6 +1547,27 @@ open class Node: Disposable, AutoCloseable, NodeInterface
     UniffiLib.uniffi_network_fn_method_node_node_id(
         it,
         _status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Отправляет текстовое сообщение пиру с node_id `to`.
+     * Сообщение идёт через mesh (ретрансляция промежуточными узлами).
+     * Возвращает число сессий, которым сообщение ушло с этого узла
+     * (0 — нет online-пиров).
+     */override fun `sendMessage`(`to`: kotlin.ULong, `text`: kotlin.String): kotlin.UInt {
+            return FfiConverterUInt.lift(
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_network_fn_method_node_send_message(
+        it,
+        
+        FfiConverterULong.lower(`to`),
+        FfiConverterString.lower(`text`),_status)
 }
     }
     )
@@ -1886,6 +1922,19 @@ sealed class NodeEvent {
         companion object
     }
     
+    /**
+     * получено текстовое сообщение (from — node_id отправителя)
+     */
+    data class MessageReceived(
+        val `from`: kotlin.ULong, 
+        val `text`: kotlin.String) : NodeEvent()
+        
+    {
+        
+
+        companion object
+    }
+    
 
     
 
@@ -1930,6 +1979,10 @@ public object FfiConverterTypeNodeEvent : FfiConverterRustBuffer<NodeEvent>{
             8 -> NodeEvent.PeersDiscovered(
                 FfiConverterULong.read(buf),
                 FfiConverterSequenceString.read(buf),
+                )
+            9 -> NodeEvent.MessageReceived(
+                FfiConverterULong.read(buf),
+                FfiConverterString.read(buf),
                 )
             else -> throw RuntimeException("invalid enum value, something is very wrong!!")
         }
@@ -1997,6 +2050,14 @@ public object FfiConverterTypeNodeEvent : FfiConverterRustBuffer<NodeEvent>{
                 + FfiConverterSequenceString.allocationSize(value.`addrs`)
             )
         }
+        is NodeEvent.MessageReceived -> {
+            // Add the size for the Int that specifies the variant plus the size needed for all fields
+            (
+                4UL
+                + FfiConverterULong.allocationSize(value.`from`)
+                + FfiConverterString.allocationSize(value.`text`)
+            )
+        }
     }
 
     override fun write(value: NodeEvent, buf: ByteBuffer) {
@@ -2044,6 +2105,12 @@ public object FfiConverterTypeNodeEvent : FfiConverterRustBuffer<NodeEvent>{
                 buf.putInt(8)
                 FfiConverterULong.write(value.`from`, buf)
                 FfiConverterSequenceString.write(value.`addrs`, buf)
+                Unit
+            }
+            is NodeEvent.MessageReceived -> {
+                buf.putInt(9)
+                FfiConverterULong.write(value.`from`, buf)
+                FfiConverterString.write(value.`text`, buf)
                 Unit
             }
         }.let { /* this makes the `when` an expression, which ensures it is exhaustive */ }

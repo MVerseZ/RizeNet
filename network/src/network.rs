@@ -5,13 +5,13 @@ use rize_core::peers::{self, PeerState};
 use rize_core::state::{
     self, STATUS_HANDSHAKE, STATUS_ONLINE, STATUS_PREHANDSHAKE, STATUS_SYNC, State,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 
@@ -45,14 +45,14 @@ fn sleep_or_stop(stop: &AtomicBool, total: Duration) {
 /// Цикл до флага stop: подключается ко всем Known-пирам из таблицы,
 /// каждое соединение — в своём потоке. После разрыва пир возвращается
 /// в ротацию и будет переподключён на следующем проходе.
-pub fn gossip_loop(_self_addr: SocketAddr, node_id: u64, stop: Arc<AtomicBool>) {
+pub fn gossip_loop(self_addr: SocketAddr, node_id: u64, stop: Arc<AtomicBool>) {
     while !stop.load(Ordering::Relaxed) {
         let free_slots = peers::with_peers(|t| MAX_OUTBOUND.saturating_sub(t.outbound_count()));
         if free_slots > 0 {
             let candidates = peers::with_peers(|t| t.candidates());
             for addr in candidates.into_iter().take(free_slots) {
                 peers::with_peers_mut(|t| t.mark(&addr, PeerState::Connecting));
-                thread::spawn(move || match dial(addr, node_id) {
+                thread::spawn(move || match dial(addr, node_id, self_addr.port()) {
                     // дубль: к пиру уже есть живое соединение (входящее) —
                     // не передозваниваемся, иначе крутились бы по кругу
                     Ok(SessionEnd::Duplicate) => {
@@ -63,7 +63,15 @@ pub fn gossip_loop(_self_addr: SocketAddr, node_id: u64, stop: Arc<AtomicBool>) 
                     }
                     Err(e) => {
                         eprintln!("[!] dial {}: {}", addr, e);
-                        peers::with_peers_mut(|t| t.release(&addr));
+                        // после MAX_DIAL_ATTEMPTS неудач подряд пир
+                        // помечается Dead и больше не дозванивается
+                        if peers::with_peers_mut(|t| t.dial_failed(&addr)) {
+                            eprintln!(
+                                "[!] {} unreachable after {} attempts, giving up",
+                                addr,
+                                peers::MAX_DIAL_ATTEMPTS
+                            );
+                        }
                     }
                 });
             }
@@ -73,14 +81,14 @@ pub fn gossip_loop(_self_addr: SocketAddr, node_id: u64, stop: Arc<AtomicBool>) 
 }
 
 /// Исходящее подключение: dial -> сессия, живущая, пока живо соединение.
-fn dial(addr: SocketAddr, node_id: u64) -> io::Result<SessionEnd> {
+fn dial(addr: SocketAddr, node_id: u64, listen_port: u16) -> io::Result<SessionEnd> {
     let stream = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT)?;
     stream.set_nodelay(true)?;
     stream.set_read_timeout(Some(Duration::from_secs(60)))?;
     stream.set_write_timeout(Some(Duration::from_secs(30)))?;
 
     peers::with_peers_mut(|t| t.mark(&addr, PeerState::Connected));
-    run_session(stream, node_id, addr, true)
+    run_session(stream, node_id, addr, true, listen_port)
 }
 
 /// Статус автомата рукопожатия одного соединения. Переходы только вперёд.
@@ -112,6 +120,8 @@ struct Session {
     session_id: u64,
     /// true, если это исходящее соединение (мы позвонили пиру)
     outgoing: bool,
+    /// наш listen-порт — сообщаем пиру в prehandshake
+    listen_port: u16,
     /// node_id пира, за которым закреплена сессия (0 — ещё не известен)
     peer_id: AtomicU64,
     status: Status,
@@ -119,14 +129,14 @@ struct Session {
     writer: Mutex<TcpStream>,
 }
 
-/// Реестр активных сессий: отсев дублей по node_id пира
-/// и принудительное закрытие сокетов при остановке узла.
+/// Реестр активных сессий: отсев дублей по node_id пира, рассылка
+/// сообщений и принудительное закрытие сокетов при остановке узла.
 #[derive(Default)]
 struct Registry {
     /// peer_id -> session_id: какая сессия обслуживает пира
     by_peer: HashMap<u64, u64>,
-    /// session_id -> клон сокета
-    streams: HashMap<u64, TcpStream>,
+    /// session_id -> сессия
+    sessions: HashMap<u64, Arc<Session>>,
 }
 
 static REGISTRY: OnceLock<Mutex<Registry>> = OnceLock::new();
@@ -138,19 +148,88 @@ fn registry() -> &'static Mutex<Registry> {
 /// Закрывает сокеты всех активных сессий (остановка узла).
 pub(crate) fn shutdown_all_sessions() {
     let registry = registry().lock().unwrap();
-    for stream in registry.streams.values() {
-        let _ = stream.shutdown(Shutdown::Both);
+    for session in registry.sessions.values() {
+        session.shutdown_socket();
     }
+}
+
+/// Шлёт пакет всем online-сессиям (кроме `exclude_session`).
+/// Возвращает число сессий, которым отправлено.
+fn send_to_online_sessions(packet: &Packet, exclude_session: Option<u64>) -> usize {
+    let sessions: Vec<Arc<Session>> = registry()
+        .lock()
+        .unwrap()
+        .sessions
+        .values()
+        .cloned()
+        .collect();
+    sessions
+        .iter()
+        .filter(|s| Some(s.session_id) != exclude_session)
+        .filter(|s| s.status.get() == STATUS_ONLINE)
+        .filter(|s| s.send(packet).is_ok())
+        .count()
+}
+
+/// Кэш id уже виденных сообщений — дедупликация при ретрансляции по mesh.
+/// Хранит последние SEEN_MESSAGES_CAP идентификаторов.
+const SEEN_MESSAGES_CAP: usize = 4096;
+
+#[derive(Default)]
+struct SeenMessages {
+    set: HashSet<u128>,
+    order: VecDeque<u128>,
+}
+
+static SEEN_MESSAGES: OnceLock<Mutex<SeenMessages>> = OnceLock::new();
+
+fn seen_messages() -> &'static Mutex<SeenMessages> {
+    SEEN_MESSAGES.get_or_init(|| Mutex::new(SeenMessages::default()))
+}
+
+/// true, если сообщение новое; id запоминается.
+fn mark_message_seen(id: u128) -> bool {
+    let mut seen = seen_messages().lock().unwrap();
+    if !seen.set.insert(id) {
+        return false;
+    }
+    seen.order.push_back(id);
+    if seen.order.len() > SEEN_MESSAGES_CAP
+        && let Some(old) = seen.order.pop_front()
+    {
+        seen.set.remove(&old);
+    }
+    true
+}
+
+fn gen_message_id() -> u128 {
+    static COUNTER: AtomicU64 = AtomicU64::new(1);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    (nanos << 32) ^ COUNTER.fetch_add(1, Ordering::Relaxed) as u128
+}
+
+/// Отправляет текстовое сообщение пиру с node_id `to`.
+/// Сообщение флудится по mesh: каждый узел ретранслирует его всем
+/// online-пирам, пока оно не дойдёт до получателя (дедупликация по id).
+/// Возвращает число сессий, которым сообщение ушло с этого узла.
+pub fn send_message_to(to: u64, text: &str) -> usize {
+    let id = gen_message_id();
+    mark_message_seen(id);
+    send_to_online_sessions(&Packet::message(id, to, text), None)
 }
 
 static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
 
 impl Session {
-    fn new(node_id: u64, outgoing: bool, stream: TcpStream) -> io::Result<Self> {
+    fn new(node_id: u64, outgoing: bool, listen_port: u16, stream: TcpStream) -> io::Result<Self> {
         Ok(Self {
             node_id,
             session_id: NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed),
             outgoing,
+            listen_port,
             peer_id: AtomicU64::new(0),
             status: Status::new(),
             seq: AtomicU64::new(1),
@@ -165,11 +244,16 @@ impl Session {
         write_frame(&mut guard, &Frame::new(self.node_id, n, packet.encode()))
     }
 
+    /// Принудительно закрывает сокет (остановка узла, вытеснение дубля).
+    fn shutdown_socket(&self) {
+        let _ = self.writer.lock().unwrap().shutdown(Shutdown::Both);
+    }
+
     /// Закрепляет сессию за пиром. Если с этим пиром уже есть активная
     /// сессия — дубль: выживает соединение, открытое узлом с меньшим
     /// node_id (обе стороны вычисляют это одинаково). Возвращает false,
     /// если текущая сессия проиграла и должна закрыться.
-    fn claim_peer(&self, peer_id: u64) -> io::Result<bool> {
+    fn claim_peer(self: &Arc<Self>, peer_id: u64) -> io::Result<bool> {
         let mut registry = registry().lock().unwrap();
         if let Some(&old_session) = registry.by_peer.get(&peer_id) {
             let keep = if self.outgoing {
@@ -181,34 +265,34 @@ impl Session {
                 return Ok(false);
             }
             // выживаем мы — закрываем старую сессию с этим пиром
-            if let Some(stream) = registry.streams.get(&old_session) {
-                let _ = stream.shutdown(Shutdown::Both);
+            if let Some(old) = registry.sessions.get(&old_session) {
+                old.shutdown_socket();
             }
         }
-        // регистрируем и сокет — вдруг сессия создана вне run_session (тесты)
-        let stream = self.writer.lock().unwrap().try_clone()?;
-        registry.streams.entry(self.session_id).or_insert(stream);
+        registry
+            .sessions
+            .entry(self.session_id)
+            .or_insert_with(|| Arc::clone(self));
         registry.by_peer.insert(peer_id, self.session_id);
         self.peer_id.store(peer_id, Ordering::Relaxed);
         Ok(true)
     }
 
-    /// Регистрирует сокет сессии, чтобы её можно было закрыть при stop.
-    fn register_stream(&self) -> io::Result<()> {
-        let stream = self.writer.lock().unwrap().try_clone()?;
+    /// Регистрирует сессию, чтобы её можно было закрыть при stop
+    /// и слать ей сообщения.
+    fn register(self: &Arc<Self>) {
         registry()
             .lock()
             .unwrap()
-            .streams
-            .insert(self.session_id, stream);
-        Ok(())
+            .sessions
+            .insert(self.session_id, Arc::clone(self));
     }
 
-    /// Снимает регистрацию сессии: сокет и слот пира, если он всё ещё наш
+    /// Снимает регистрацию сессии: слот пира, если он всё ещё наш
     /// (дубль-победитель мог уже занять его — тогда не трогаем).
     fn release(&self) {
         let mut registry = registry().lock().unwrap();
-        registry.streams.remove(&self.session_id);
+        registry.sessions.remove(&self.session_id);
 
         let peer_id = self.peer_id.load(Ordering::Relaxed);
         if peer_id != 0 && registry.by_peer.get(&peer_id) == Some(&self.session_id) {
@@ -234,9 +318,15 @@ fn run_session(
     node_id: u64,
     remote: SocketAddr,
     outgoing: bool,
+    listen_port: u16,
 ) -> io::Result<SessionEnd> {
-    let session = Arc::new(Session::new(node_id, outgoing, stream.try_clone()?)?);
-    session.register_stream()?;
+    let session = Arc::new(Session::new(
+        node_id,
+        outgoing,
+        listen_port,
+        stream.try_clone()?,
+    )?);
+    session.register();
     events::emit(NodeEvent::Connected {
         addr: remote.to_string(),
         outgoing,
@@ -283,6 +373,16 @@ fn session_reader(
         let packet = Packet::decode(&frame.payload)?;
         match packet.kind {
             PacketKind::PreHandShake => {
+                // пир сообщил свой listen-порт: если он у нас Dead —
+                // оживляем, раз он сам до нас достучался
+                if let Some(port) = packet.listen_port() {
+                    let peer_listen = SocketAddr::new(remote.ip(), port);
+                    if peers::with_peers_mut(|t| t.revive(&peer_listen)) {
+                        events::emit(NodeEvent::PeerRevived {
+                            addr: peer_listen.to_string(),
+                        });
+                    }
+                }
                 session.status.advance(STATUS_HANDSHAKE);
             }
             PacketKind::Handshake => {
@@ -332,6 +432,26 @@ fn session_reader(
                     }
                 });
             }
+            PacketKind::Message => {
+                let (id, to, text) = packet.message_parts()?;
+                // уже видели это сообщение — дубль ретрансляции, игнорируем
+                if !mark_message_seen(id) {
+                    continue;
+                }
+                if to == session.node_id {
+                    // сообщение нам — забираем, дальше не пересылаем
+                    events::emit(NodeEvent::MessageReceived {
+                        from: frame.origin,
+                        text,
+                    });
+                } else {
+                    // транзит по mesh: пересылаем всем online-пирам, кроме отправителя
+                    send_to_online_sessions(
+                        &Packet::message(id, to, &text),
+                        Some(session.session_id),
+                    );
+                }
+            }
         }
     }
     Ok(SessionEnd::Closed)
@@ -343,7 +463,7 @@ fn session_reader(
 fn packet_loop(session: &Arc<Session>) -> io::Result<()> {
     loop {
         let packet = match session.status.get() {
-            STATUS_PREHANDSHAKE => Some(Packet::pre_handshake()),
+            STATUS_PREHANDSHAKE => Some(Packet::pre_handshake(session.listen_port)),
             STATUS_HANDSHAKE => {
                 let st: State = state::with_state(|st| *st);
                 Some(Packet::handshake(st))
@@ -368,6 +488,7 @@ fn packet_loop(session: &Arc<Session>) -> io::Result<()> {
 pub fn start_listener(addr: SocketAddr, node_id: u64, stop: Arc<AtomicBool>) -> io::Result<()> {
     let listener = TcpListener::bind(addr)?;
     listener.set_nonblocking(true)?;
+    let listen_port = listener.local_addr()?.port();
     events::emit(NodeEvent::Listening {
         addr: listener.local_addr()?.to_string(),
     });
@@ -377,7 +498,7 @@ pub fn start_listener(addr: SocketAddr, node_id: u64, stop: Arc<AtomicBool>) -> 
             Ok((stream, _)) => {
                 stream.set_nonblocking(false)?;
                 thread::spawn(move || {
-                    if let Err(e) = handle_connection(stream, node_id) {
+                    if let Err(e) = handle_connection(stream, node_id, listen_port) {
                         eprintln!("connection error: {e:?}");
                     }
                 });
@@ -391,12 +512,12 @@ pub fn start_listener(addr: SocketAddr, node_id: u64, stop: Arc<AtomicBool>) -> 
     Ok(())
 }
 
-fn handle_connection(s: TcpStream, node_id: u64) -> io::Result<()> {
+fn handle_connection(s: TcpStream, node_id: u64, listen_port: u16) -> io::Result<()> {
     let remote = s.peer_addr()?;
     s.set_read_timeout(Some(Duration::from_secs(60)))?;
     s.set_write_timeout(Some(Duration::from_secs(30)))?;
 
-    run_session(s, node_id, remote, false)?;
+    run_session(s, node_id, remote, false, listen_port)?;
     Ok(())
 }
 
@@ -415,9 +536,12 @@ mod tests {
         (client, server)
     }
 
-    fn session(node_id: u64, outgoing: bool) -> (Session, TcpStream) {
+    fn session(node_id: u64, outgoing: bool) -> (Arc<Session>, TcpStream) {
         let (client, peer_end) = tcp_pair();
-        (Session::new(node_id, outgoing, client).unwrap(), peer_end)
+        (
+            Arc::new(Session::new(node_id, outgoing, 0, client).unwrap()),
+            peer_end,
+        )
     }
 
     #[test]

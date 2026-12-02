@@ -26,6 +26,10 @@ pub enum NodeEvent {
     ChainIdMismatch { addr: String, peer_chain: u32 },
     /// от пира получен список узлов
     PeersDiscovered { from: u64, addrs: Vec<String> },
+    /// получено текстовое сообщение (from — node_id отправителя)
+    MessageReceived { from: u64, text: String },
+    /// Dead-пир сам подключился к нам и ожил в таблице
+    PeerRevived { addr: String },
 }
 
 /// Обработчик событий узла. На стороне Rust реализуется автоматически

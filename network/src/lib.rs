@@ -9,5 +9,5 @@ pub mod protocol;
 
 pub use events::{NodeEvent, NodeEventListener, set_event_listener};
 pub use http::start_http_listener;
-pub use network::{gossip_loop, start_listener};
+pub use network::{gossip_loop, send_message_to, start_listener};
 pub use node::{Node, NodeConfig, NodeError};

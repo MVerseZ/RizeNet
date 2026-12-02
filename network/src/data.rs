@@ -114,6 +114,8 @@ pub enum PacketKind {
     GetPeers = 0x06,
     /// список пиров: [count u8] + count * ([ip: 4 байта][port: u16 BE])
     Peers = 0x07,
+    /// текстовое сообщение: [id: u128 BE][to: u64 BE][text utf8]
+    Message = 0x08,
 }
 
 impl Packet {
@@ -124,12 +126,26 @@ impl Packet {
         }
     }
 
-    pub fn pre_handshake() -> Self {
+    pub fn pre_handshake(listen_port: u16) -> Self {
         let ts = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_secs();
-        Self::new(PacketKind::PreHandShake, ts.to_be_bytes().to_vec())
+        let mut data = Vec::with_capacity(10);
+        data.extend_from_slice(&ts.to_be_bytes());
+        // свой listen-порт: пир сможет сопоставить входящее соединение
+        // с записью в таблице (и оживить её, если пир был Dead)
+        data.extend_from_slice(&listen_port.to_be_bytes());
+        Self::new(PacketKind::PreHandShake, data)
+    }
+
+    /// Listen-порт из пакета PreHandShake; None — пир его не сообщил
+    /// (короткий пакет из 8 байт: только UNIX-time).
+    pub fn listen_port(&self) -> Option<u16> {
+        if self.kind != PacketKind::PreHandShake || self.data.len() < 10 {
+            return None;
+        }
+        Some(u16::from_be_bytes(self.data[8..10].try_into().unwrap()))
     }
 
     pub fn handshake(st: State) -> Self {
@@ -219,6 +235,40 @@ impl Packet {
         Ok(u64::from_be_bytes(bytes))
     }
 
+    /// Текстовое сообщение конкретному пиру (`to` — его node_id).
+    /// id уникален — для дедупликации при ретрансляции по mesh.
+    pub fn message(id: u128, to: u64, text: &str) -> Self {
+        let mut data = Vec::with_capacity(24 + text.len());
+        data.extend_from_slice(&id.to_be_bytes());
+        data.extend_from_slice(&to.to_be_bytes());
+        data.extend_from_slice(text.as_bytes());
+        Self::new(PacketKind::Message, data)
+    }
+
+    /// Разбор пакета Message: (id, node_id получателя, текст).
+    pub fn message_parts(&self) -> io::Result<(u128, u64, String)> {
+        if self.kind != PacketKind::Message {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "message_parts вызван не для пакета Message",
+            ));
+        }
+        if self.data.len() < 24 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "Message: ожидается минимум 24 байта (id + to), получено {}",
+                    self.data.len()
+                ),
+            ));
+        }
+        let id = u128::from_be_bytes(self.data[..16].try_into().unwrap());
+        let to = u64::from_be_bytes(self.data[16..24].try_into().unwrap());
+        let text = String::from_utf8(self.data[24..].to_vec())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "Message: текст не в UTF-8"))?;
+        Ok((id, to, text))
+    }
+
     /// chain_id из пакета Handshake.
     pub fn chain_id(&self) -> io::Result<u32> {
         if self.kind != PacketKind::Handshake {
@@ -258,6 +308,7 @@ impl Packet {
             0x05 => PacketKind::Pong,
             0x06 => PacketKind::GetPeers,
             0x07 => PacketKind::Peers,
+            0x08 => PacketKind::Message,
             other => {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -286,6 +337,7 @@ mod tests {
             PacketKind::Pong,
             PacketKind::GetPeers,
             PacketKind::Peers,
+            PacketKind::Message,
         ] {
             let packet = Packet::new(kind, vec![1, 2, 3]);
             let decoded = Packet::decode(&packet.encode()).unwrap();
@@ -306,14 +358,24 @@ mod tests {
     }
 
     #[test]
-    fn pre_handshake_carries_unix_time() {
-        let packet = Packet::pre_handshake();
+    fn pre_handshake_carries_unix_time_and_port() {
+        let packet = Packet::pre_handshake(9091);
         assert_eq!(packet.kind, PacketKind::PreHandShake);
-        assert_eq!(packet.data.len(), 8);
+        assert_eq!(packet.data.len(), 10);
 
-        let ts = u64::from_be_bytes(packet.data[..].try_into().unwrap());
+        let ts = u64::from_be_bytes(packet.data[..8].try_into().unwrap());
         // метка должна быть позже 2020-01-01
         assert!(ts > 1_577_836_800);
+        assert_eq!(packet.listen_port(), Some(9091));
+    }
+
+    #[test]
+    fn listen_port_none_for_legacy_packet() {
+        // старый 8-байтовый prehandshake без порта
+        let packet = Packet::new(PacketKind::PreHandShake, 0u64.to_be_bytes().to_vec());
+        assert_eq!(packet.listen_port(), None);
+        // не тот kind
+        assert_eq!(Packet::get_peers().listen_port(), None);
     }
 
     #[test]
@@ -427,5 +489,37 @@ mod tests {
         let packet = Packet::get_peers();
         assert_eq!(packet.kind, PacketKind::GetPeers);
         assert!(packet.data.is_empty());
+    }
+
+    #[test]
+    fn message_roundtrip() {
+        let packet = Packet::message(0xDEAD_BEEF_CAFE, 0xABCD, "привет, mesh!");
+        assert_eq!(packet.kind, PacketKind::Message);
+
+        let (id, to, text) = packet.message_parts().unwrap();
+        assert_eq!(id, 0xDEAD_BEEF_CAFE);
+        assert_eq!(to, 0xABCD);
+        assert_eq!(text, "привет, mesh!");
+    }
+
+    #[test]
+    fn message_parts_rejects_bad_data() {
+        // не тот kind
+        assert!(Packet::get_peers().message_parts().is_err());
+        // короче 24 байт (id + to)
+        assert!(
+            Packet::new(PacketKind::Message, vec![1, 2, 3])
+                .message_parts()
+                .is_err()
+        );
+        // текст не в UTF-8
+        let mut data = 1u128.to_be_bytes().to_vec();
+        data.extend_from_slice(&2u64.to_be_bytes());
+        data.push(0xFF);
+        assert!(
+            Packet::new(PacketKind::Message, data)
+                .message_parts()
+                .is_err()
+        );
     }
 }
