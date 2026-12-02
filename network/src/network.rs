@@ -3,7 +3,7 @@ use crate::protocol::{read_frame, write_frame};
 use core::state::{self, STATUS_HANDSHAKE, STATUS_ONLINE, STATUS_PREHANDSHAKE, STATUS_SYNC, State};
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -91,20 +91,63 @@ fn outgoing_session(stream: TcpStream, node_id: u64, remote: SocketAddr) -> io::
     run_session(stream, node_id, remote)
 }
 
+/// Статус автомата рукопожатия одного соединения. Переходы только вперёд.
+struct Status(AtomicU8);
+
+impl Status {
+    fn new() -> Self {
+        Self(AtomicU8::new(STATUS_PREHANDSHAKE))
+    }
+
+    fn get(&self) -> u8 {
+        self.0.load(Ordering::Relaxed)
+    }
+
+    /// Продвигает статус до `to`, если `to` впереди текущего; откат игнорируется.
+    fn advance(&self, to: u8) {
+        self.0.fetch_max(to, Ordering::Relaxed);
+    }
+}
+
+/// Состояние одного соединения с пиром. У каждой сессии свой статус
+/// автомата, счётчик seq и writer — переходы одного пира не влияют
+/// на других. Писатель один на два потока (Mutex), чтобы фреймы
+/// не перемешивались в сокете.
+struct Session {
+    node_id: u64,
+    status: Status,
+    seq: AtomicU64,
+    writer: Mutex<TcpStream>,
+}
+
+impl Session {
+    fn new(node_id: u64, stream: TcpStream) -> io::Result<Self> {
+        Ok(Self {
+            node_id,
+            status: Status::new(),
+            seq: AtomicU64::new(1),
+            writer: Mutex::new(stream),
+        })
+    }
+
+    /// Шлёт один пакет через общий writer.
+    fn send(&self, packet: &Packet) -> io::Result<()> {
+        let n = self.seq.fetch_add(1, Ordering::Relaxed);
+        let mut guard = self.writer.lock().unwrap();
+        write_frame(&mut guard, &Frame::new(self.node_id, n, packet.encode()))
+    }
+}
+
 /// Общая часть после подключения: писатель шлёт пакеты по таймеру,
 /// читатель разбирает входящие и отвечает на запросы.
-/// Писатель один на двоих (Arc<Mutex<..>>), чтобы фреймы не перемешивались
-/// в сокете, и общий счётчик seq, чтобы номера не пересекались.
 /// Живёт, пока живо соединение.
 fn run_session(mut stream: TcpStream, node_id: u64, remote: SocketAddr) -> io::Result<()> {
-    let writer = Arc::new(Mutex::new(stream.try_clone()?));
-    let seq = Arc::new(AtomicU64::new(1));
+    let session = Arc::new(Session::new(node_id, stream.try_clone()?)?);
 
-    let w = Arc::clone(&writer);
-    let s = Arc::clone(&seq);
-    let writer_thread = thread::spawn(move || packet_loop(&w, &s, node_id));
+    let s = Arc::clone(&session);
+    let writer_thread = thread::spawn(move || packet_loop(&s));
 
-    let result = session_reader(&mut stream, remote, node_id, &writer, &seq);
+    let result = session_reader(&mut stream, remote, &session);
 
     println!("[-] {} disconnected", remote);
     drop(stream);
@@ -112,43 +155,25 @@ fn run_session(mut stream: TcpStream, node_id: u64, remote: SocketAddr) -> io::R
     result
 }
 
-/// Шлёт один пакет через общий writer.
-fn send_packet(
-    writer: &Arc<Mutex<TcpStream>>,
-    node_id: u64,
-    seq: &Arc<AtomicU64>,
-    packet: &Packet,
-) -> io::Result<()> {
-    let n = seq.fetch_add(1, Ordering::Relaxed);
-    let mut guard = writer.lock().unwrap();
-    write_frame(&mut guard, &Frame::new(node_id, n, packet.encode()))
-}
-
 /// Читает пакеты, пока пир не закроет соединение.
-/// Переходы статуса только вперёд:
+/// Переходы статуса сессии только вперёд:
 /// prehandshake -> 0x2, handshake -> 0x3, sync -> 0x4 (online).
 /// В online отвечает на ping (pong) и get_peers (peers).
 fn session_reader(
     stream: &mut TcpStream,
     remote: SocketAddr,
-    node_id: u64,
-    writer: &Arc<Mutex<TcpStream>>,
-    seq: &Arc<AtomicU64>,
+    session: &Arc<Session>,
 ) -> io::Result<()> {
     while let Some(frame) = read_frame(stream)? {
         let packet = Packet::decode(&frame.payload)?;
         match packet.kind {
             PacketKind::PreHandShake => {
                 println!("[<] prehandshake from {:016x} ({})", frame.origin, remote);
-                state::with_net_state_mut(|st| {
-                    st.status = st.status.max(STATUS_HANDSHAKE);
-                });
+                session.status.advance(STATUS_HANDSHAKE);
             }
             PacketKind::Handshake => {
                 println!("[<] handshake from {:016x} ({})", frame.origin, remote);
-                state::with_net_state_mut(|st| {
-                    st.status = st.status.max(STATUS_SYNC);
-                });
+                session.status.advance(STATUS_SYNC);
             }
             PacketKind::Sync => {
                 println!(
@@ -157,14 +182,12 @@ fn session_reader(
                     remote,
                     packet.data.len()
                 );
-                state::with_net_state_mut(|st| {
-                    st.status = st.status.max(STATUS_ONLINE);
-                });
+                session.status.advance(STATUS_ONLINE);
             }
             PacketKind::Ping => {
                 let nonce = packet.nonce()?;
                 println!("[<] ping from {:016x} ({})", frame.origin, remote);
-                send_packet(writer, node_id, seq, &Packet::pong(nonce))?;
+                session.send(&Packet::pong(nonce))?;
             }
             PacketKind::Pong => {
                 println!(
@@ -176,7 +199,7 @@ fn session_reader(
             }
             PacketKind::GetPeers => {
                 println!("[<] get_peers from {:016x} ({})", frame.origin, remote);
-                send_packet(writer, node_id, seq, &Packet::peers(&known_peers()))?;
+                session.send(&Packet::peers(&known_peers()))?;
             }
             PacketKind::Peers => {
                 let peers = packet.peer_list()?;
@@ -191,31 +214,17 @@ fn session_reader(
                         .join(", ")
                 );
             }
-            PacketKind::NewBlock => {
-                println!(
-                    "[<] new block from {:016x} ({}): {} bytes",
-                    frame.origin,
-                    remote,
-                    packet.data.len()
-                );
-            }
         }
     }
     Ok(())
 }
 
-/// Шлёт пакет по текущему статусу:
+/// Шлёт пакет по текущему статусу сессии:
 /// 0x1 prehandshake, 0x2 handshake, 0x3 sync, 0x4 ping.
 /// Выходит с ошибкой, когда пир недоступен.
-fn packet_loop(
-    writer: &Arc<Mutex<TcpStream>>,
-    seq: &Arc<AtomicU64>,
-    node_id: u64,
-) -> io::Result<()> {
+fn packet_loop(session: &Arc<Session>) -> io::Result<()> {
     loop {
-        let status = state::with_net_state(|st| st.status);
-
-        let packet = match status {
+        let packet = match session.status.get() {
             STATUS_PREHANDSHAKE => Some(Packet::pre_handshake()),
             STATUS_HANDSHAKE => {
                 let st: State = state::with_state(|st| *st);
@@ -225,12 +234,12 @@ fn packet_loop(
                 let st: State = state::with_state(|st| *st);
                 Some(Packet::sync(st))
             }
-            STATUS_ONLINE => Some(Packet::ping(seq.load(Ordering::Relaxed))),
+            STATUS_ONLINE => Some(Packet::ping(session.seq.load(Ordering::Relaxed))),
             _ => None,
         };
 
         if let Some(p) = packet {
-            send_packet(writer, node_id, seq, &p)?;
+            session.send(&p)?;
         }
 
         thread::sleep(PACKET_INTERVAL);
@@ -262,4 +271,40 @@ fn handle_connection(s: TcpStream, node_id: u64) -> io::Result<()> {
     s.set_write_timeout(Some(Duration::from_secs(30)))?;
 
     run_session(s, node_id, remote)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn status_starts_at_prehandshake() {
+        assert_eq!(Status::new().get(), STATUS_PREHANDSHAKE);
+    }
+
+    #[test]
+    fn status_only_moves_forward() {
+        let status = Status::new();
+
+        status.advance(STATUS_SYNC);
+        assert_eq!(status.get(), STATUS_SYNC);
+
+        // попытка отката игнорируется
+        status.advance(STATUS_HANDSHAKE);
+        assert_eq!(status.get(), STATUS_SYNC);
+
+        status.advance(STATUS_ONLINE);
+        assert_eq!(status.get(), STATUS_ONLINE);
+    }
+
+    #[test]
+    fn statuses_are_independent_per_session() {
+        let first = Status::new();
+        let second = Status::new();
+
+        first.advance(STATUS_ONLINE);
+        assert_eq!(first.get(), STATUS_ONLINE);
+        // второй «пир» остался на своём начальном статусе
+        assert_eq!(second.get(), STATUS_PREHANDSHAKE);
+    }
 }

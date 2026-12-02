@@ -13,12 +13,9 @@ impl State {
     }
 }
 
-pub struct NetState {
-    pub status: u8,
-}
-
 /// Статусы сетевого автомата. Переходы только вперёд:
 /// PREHANDSHAKE -> HANDSHAKE -> SYNC -> ONLINE.
+/// Живут в сессии соединения (крейт network), а не глобально.
 pub const STATUS_PREHANDSHAKE: u8 = 0x1;
 pub const STATUS_HANDSHAKE: u8 = 0x2;
 pub const STATUS_SYNC: u8 = 0x3;
@@ -52,41 +49,12 @@ pub fn with_state<R>(f: impl FnOnce(&State) -> R) -> R {
 //     f(&mut guard)
 // }
 
-static NETWORK_STATE: OnceLock<RwLock<NetState>> = OnceLock::new();
-
-pub fn init_network_state(s: u8) {
-    NETWORK_STATE
-        .set(RwLock::new(NetState { status: s }))
-        .ok()
-        .expect("Network state was initialized");
-}
-
-/// Чтение: много читателей одновременно
-pub fn with_net_state<R>(f: impl FnOnce(&NetState) -> R) -> R {
-    let guard = NETWORK_STATE
-        .get()
-        .expect("Network state is nul")
-        .read()
-        .unwrap();
-    f(&guard)
-}
-
-/// Мутация: эксклюзивный доступ
-pub fn with_net_state_mut<R>(f: impl FnOnce(&mut NetState) -> R) -> R {
-    let mut guard = NETWORK_STATE
-        .get()
-        .expect("Network state is nul")
-        .write()
-        .unwrap();
-    f(&mut guard)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    // Глобальные OnceLock живут на весь тестовый процесс, поэтому
-    // каждый статик инициализируется ровно в одном тесте.
+    // Глобальный OnceLock живёт на весь тестовый процесс, поэтому
+    // инициализируется ровно в одном тесте.
 
     #[test]
     fn state_init_and_read() {
@@ -100,14 +68,5 @@ mod tests {
             chain_id: 0x0102_0304,
         };
         assert_eq!(st.to_vec(), vec![0x01, 0x02, 0x03, 0x04]);
-    }
-
-    #[test]
-    fn net_state_read_and_mutate() {
-        init_network_state(0x1);
-        assert_eq!(with_net_state(|st| st.status), 0x1);
-
-        with_net_state_mut(|st| st.status = 0x3);
-        assert_eq!(with_net_state(|st| st.status), 0x3);
     }
 }

@@ -1,12 +1,39 @@
 //! Сквозной тест handshake: реальный listener + клиент по TCP.
-//! Проверяет автомат статусов 0x1 -> 0x2 -> 0x3 на стороне сервера.
+//! Проверяет автомат статусов 0x1 -> 0x2 -> 0x3 -> 0x4 на стороне сервера
+//! и что статус каждого соединения — свой.
 
 use std::io::{Read, Write};
 use std::net::TcpStream;
+use std::sync::Once;
 use std::time::Duration;
 
 const SERVER_ID: u64 = 0xAAAA;
 const CLIENT_ID: u64 = 0xBBBB;
+
+/// core::state — глобальный OnceLock на процесс: инициализируем один раз.
+fn setup() {
+    static INIT: Once = Once::new();
+    INIT.call_once(|| core::state::init(1));
+}
+
+/// Поднимает listener на свободном порту.
+fn spawn_listener() -> std::net::SocketAddr {
+    let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = probe.local_addr().unwrap();
+    drop(probe);
+
+    std::thread::spawn(move || network::start_listener(addr, SERVER_ID));
+    std::thread::sleep(Duration::from_millis(200));
+    addr
+}
+
+fn connect(addr: std::net::SocketAddr) -> TcpStream {
+    let client = TcpStream::connect(addr).unwrap();
+    client
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    client
+}
 
 /// Читает один фрейм: [origin u64][seq u64][len u32][payload].
 fn read_frame(stream: &mut TcpStream) -> Option<(u64, Vec<u8>)> {
@@ -46,21 +73,9 @@ fn read_until_kind(stream: &mut TcpStream, want: u8) -> Vec<u8> {
 
 #[test]
 fn handshake_progresses_to_sync() {
-    core::state::init(1);
-    core::state::init_network_state(core::state::STATUS_PREHANDSHAKE);
-
-    // берём свободный порт
-    let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = probe.local_addr().unwrap();
-    drop(probe);
-
-    std::thread::spawn(move || network::start_listener(addr, SERVER_ID));
-    std::thread::sleep(Duration::from_millis(200));
-
-    let mut client = TcpStream::connect(addr).unwrap();
-    client
-        .set_read_timeout(Some(Duration::from_secs(10)))
-        .unwrap();
+    setup();
+    let addr = spawn_listener();
+    let mut client = connect(addr);
 
     // статус 0x1: сервер шлёт prehandshake
     read_until_kind(&mut client, 0x01);
@@ -68,26 +83,14 @@ fn handshake_progresses_to_sync() {
     // отвечаем prehandshake -> статус 0x2, сервер шлёт handshake
     write_packet(&mut client, 1, 0x01, &0u64.to_be_bytes());
     read_until_kind(&mut client, 0x02);
-    assert_eq!(
-        core::state::with_net_state(|st| st.status),
-        core::state::STATUS_HANDSHAKE
-    );
 
     // отвечаем handshake -> статус 0x3, сервер шлёт sync
     write_packet(&mut client, 2, 0x02, &1u32.to_be_bytes());
     read_until_kind(&mut client, 0x03);
-    assert_eq!(
-        core::state::with_net_state(|st| st.status),
-        core::state::STATUS_SYNC
-    );
 
     // отвечаем sync -> статус 0x4 (online), сервер шлёт ping
     write_packet(&mut client, 3, 0x03, &1u32.to_be_bytes());
     let ping = read_until_kind(&mut client, 0x04);
-    assert_eq!(
-        core::state::with_net_state(|st| st.status),
-        core::state::STATUS_ONLINE
-    );
 
     // ping несёт 8-байтовый nonce; отвечаем pong с тем же nonce
     let nonce = u64::from_be_bytes(ping[1..9].try_into().unwrap());
@@ -113,4 +116,35 @@ fn handshake_progresses_to_sync() {
         entries.contains(&("127.0.0.1".to_string(), 9091)),
         "в списке пиров нет 127.0.0.1:9091: {entries:?}"
     );
+}
+
+/// Первый клиент дошёл до online; второй подключается к тому же серверу
+/// и обязан начать с prehandshake, а не с пакетов online-стадии.
+#[test]
+fn second_connection_starts_own_handshake() {
+    setup();
+    let addr = spawn_listener();
+
+    // клиент A проходит весь автомат до online
+    let mut a = connect(addr);
+    read_until_kind(&mut a, 0x01);
+    write_packet(&mut a, 1, 0x01, &0u64.to_be_bytes());
+    read_until_kind(&mut a, 0x02);
+    write_packet(&mut a, 2, 0x02, &1u32.to_be_bytes());
+    read_until_kind(&mut a, 0x03);
+    write_packet(&mut a, 3, 0x03, &1u32.to_be_bytes());
+    read_until_kind(&mut a, 0x04);
+
+    // клиент B подключается: сервер должен слать ему prehandshake (0x01),
+    // а не ping (0x04) от чужой сессии
+    let mut b = connect(addr);
+    for _ in 0..3 {
+        let (origin, payload) = read_frame(&mut b).expect("фрейм от сервера");
+        assert_eq!(origin, SERVER_ID);
+        assert_eq!(
+            payload[0], 0x01,
+            "сессия B получила пакет чужой стадии: kind=0x{:02x}",
+            payload[0]
+        );
+    }
 }

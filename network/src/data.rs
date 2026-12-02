@@ -114,8 +114,6 @@ pub enum PacketKind {
     GetPeers = 0x06,
     /// список пиров: [count u8] + count * ([ip: 4 байта][port: u16 BE])
     Peers = 0x07,
-    /// новый блок; data — тело блока (непрозрачные байты)
-    NewBlock = 0x08,
 }
 
 impl Packet {
@@ -221,10 +219,6 @@ impl Packet {
         Ok(u64::from_be_bytes(bytes))
     }
 
-    pub fn new_block(data: impl Into<Vec<u8>>) -> Self {
-        Self::new(PacketKind::NewBlock, data)
-    }
-
     pub fn encode(&self) -> Vec<u8> {
         let mut buf = Vec::with_capacity(1 + self.data.len());
         buf.push(self.kind as u8);
@@ -244,7 +238,6 @@ impl Packet {
             0x05 => PacketKind::Pong,
             0x06 => PacketKind::GetPeers,
             0x07 => PacketKind::Peers,
-            0x08 => PacketKind::NewBlock,
             other => {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -273,7 +266,6 @@ mod tests {
             PacketKind::Pong,
             PacketKind::GetPeers,
             PacketKind::Peers,
-            PacketKind::NewBlock,
         ] {
             let packet = Packet::new(kind, vec![1, 2, 3]);
             let decoded = Packet::decode(&packet.encode()).unwrap();
@@ -404,12 +396,5 @@ mod tests {
         let packet = Packet::get_peers();
         assert_eq!(packet.kind, PacketKind::GetPeers);
         assert!(packet.data.is_empty());
-    }
-
-    #[test]
-    fn new_block_carries_opaque_payload() {
-        let packet = Packet::new_block(vec![0xAA; 100]);
-        assert_eq!(packet.kind, PacketKind::NewBlock);
-        assert_eq!(packet.data, vec![0xAA; 100]);
     }
 }
