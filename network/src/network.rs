@@ -1,94 +1,68 @@
 use crate::data::{Frame, Packet, PacketKind};
 use crate::protocol::{read_frame, write_frame};
+use core::peers::{self, PeerState};
 use core::state::{self, STATUS_HANDSHAKE, STATUS_ONLINE, STATUS_PREHANDSHAKE, STATUS_SYNC, State};
 use std::io;
-use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
-// Адреса соседних gossip-узлов.
-const GOSSIP_PORT: u16 = 8080;
-
-const GOSSIP_ENDPOINTS: [(Ipv4Addr, u16); 2] = [
-    // (Ipv4Addr::new(192, 168, 1, 1), 9091),
-    (Ipv4Addr::new(10, 0, 0, 1), GOSSIP_PORT),
-    (Ipv4Addr::new(127, 0, 0, 1), 9091),
-];
-
-const CONNECT_ATTEMPTS: u32 = 3;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 
-/// Известные gossip-узлы как список адресов.
+/// Пауза между проходами gossip-цикла по таблице пиров.
+const GOSSIP_INTERVAL: Duration = Duration::from_secs(5);
+
+/// Максимум одновременных исходящих соединений.
+const MAX_OUTBOUND: usize = 8;
+
+/// Сколько адресов отдаём в ответе на GetPeers.
+const PEERS_RESPONSE_LIMIT: usize = 16;
+
+/// Известные узлы из таблицы пиров (для ответа на GetPeers).
 pub fn known_peers() -> Vec<SocketAddr> {
-    GOSSIP_ENDPOINTS
-        .iter()
-        .map(|(ip, port)| SocketAddr::from((*ip, *port)))
-        .collect()
+    peers::with_peers(|t| t.snapshot(PEERS_RESPONSE_LIMIT))
 }
 
 /// Как часто шлём пакет, пока соединение живо.
 const PACKET_INTERVAL: Duration = Duration::from_millis(500);
 
-/// Пауза между проходами по списку узлов.
-const RETRY_PAUSE: Duration = Duration::from_secs(1);
+/// Бесконечный цикл: подключается ко всем Known-пирам из таблицы,
+/// каждое соединение — в своём потоке. После разрыва пир возвращается
+/// в ротацию и будет переподключён на следующем проходе.
+pub fn gossip_loop(self_addr: SocketAddr, node_id: u64) {
+    println!("[*] gossip loop started, self {}", self_addr);
 
-pub fn init_gossip(self_addr: SocketAddr, node_id: u64) {
-    println!(
-        "[*] init gossip with address {} and node id {}",
-        self_addr, node_id
-    );
-
-    state::with_state(|st| {
-        println!("[*] current state <chain_id:{}>", st.chain_id);
-    });
-
-    let mut last_err: Option<io::Error> = None;
-
-    for (ip, port) in GOSSIP_ENDPOINTS {
-        let addr = SocketAddr::from((ip, port));
-        if addr == self_addr {
-            continue;
-        }
-
-        for attempt in 1..=CONNECT_ATTEMPTS {
-            match TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT) {
-                Ok(stream) => {
-                    // сессия живёт, пока живо соединение
-                    if let Err(e) = outgoing_session(stream, node_id, addr) {
-                        eprintln!("[!] session with {}: {}", addr, e);
+    loop {
+        let free_slots = peers::with_peers(|t| MAX_OUTBOUND.saturating_sub(t.outbound_count()));
+        if free_slots > 0 {
+            let candidates = peers::with_peers(|t| t.candidates());
+            for addr in candidates.into_iter().take(free_slots) {
+                peers::with_peers_mut(|t| t.mark(&addr, PeerState::Connecting));
+                thread::spawn(move || {
+                    if let Err(e) = dial(addr, node_id) {
+                        eprintln!("[!] dial {}: {}", addr, e);
                     }
-                    break;
-                }
-                Err(e) => {
-                    eprintln!(
-                        "[!] attempt {}/{} to {}: {}",
-                        attempt, CONNECT_ATTEMPTS, addr, e
-                    );
-                    last_err = Some(e);
-                    if attempt < CONNECT_ATTEMPTS {
-                        thread::sleep(Duration::from_millis(500 * (1u64 << (attempt - 1))));
-                    }
-                }
+                    // сессия завершилась (или не началась) — пир снова кандидат
+                    peers::with_peers_mut(|t| t.release(&addr));
+                });
             }
         }
+        thread::sleep(GOSSIP_INTERVAL);
     }
-
-    if let Some(e) = last_err {
-        eprintln!("[!] gossip: all nodes unreachable, last error: {}", e);
-    }
-    thread::sleep(RETRY_PAUSE);
 }
 
-/// Сторона, которая подключилась к пиру: сразу сессия, handshake — пакетами.
-fn outgoing_session(stream: TcpStream, node_id: u64, remote: SocketAddr) -> io::Result<()> {
+/// Исходящее подключение: dial -> сессия, живущая, пока живо соединение.
+fn dial(addr: SocketAddr, node_id: u64) -> io::Result<()> {
+    let stream = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT)?;
     stream.set_nodelay(true)?;
     stream.set_read_timeout(Some(Duration::from_secs(60)))?;
     stream.set_write_timeout(Some(Duration::from_secs(30)))?;
 
-    println!("[+] gossip-connect to {}", remote);
-    run_session(stream, node_id, remote)
+    peers::with_peers_mut(|t| t.mark(&addr, PeerState::Connected));
+    println!("[+] gossip-connect to {}", addr);
+    run_session(stream, node_id, addr)
 }
 
 /// Статус автомата рукопожатия одного соединения. Переходы только вперёд.
@@ -104,8 +78,10 @@ impl Status {
     }
 
     /// Продвигает статус до `to`, если `to` впереди текущего; откат игнорируется.
-    fn advance(&self, to: u8) {
-        self.0.fetch_max(to, Ordering::Relaxed);
+    /// Возвращает true, только если статус реально изменился.
+    fn advance(&self, to: u8) -> bool {
+        let prev = self.0.fetch_max(to, Ordering::Relaxed);
+        prev < to
     }
 }
 
@@ -150,6 +126,9 @@ fn run_session(mut stream: TcpStream, node_id: u64, remote: SocketAddr) -> io::R
     let result = session_reader(&mut stream, remote, &session);
 
     println!("[-] {} disconnected", remote);
+    // закрываем сокет для всех клонов, иначе writer-поток продолжит
+    // слать в ещё живое соединение и join зависнет
+    let _ = stream.shutdown(Shutdown::Both);
     drop(stream);
     let _ = writer_thread.join();
     result
@@ -172,6 +151,14 @@ fn session_reader(
                 session.status.advance(STATUS_HANDSHAKE);
             }
             PacketKind::Handshake => {
+                let peer_chain = packet.chain_id()?;
+                let own_chain = state::with_state(|st| st.chain_id);
+                if peer_chain != own_chain {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("чужая сеть: chain_id пира {peer_chain}, наш {own_chain}"),
+                    ));
+                }
                 println!("[<] handshake from {:016x} ({})", frame.origin, remote);
                 session.status.advance(STATUS_SYNC);
             }
@@ -182,7 +169,10 @@ fn session_reader(
                     remote,
                     packet.data.len()
                 );
-                session.status.advance(STATUS_ONLINE);
+                if session.status.advance(STATUS_ONLINE) {
+                    // только что вышли в online — запросим у пира его узлы
+                    session.send(&Packet::get_peers())?;
+                }
             }
             PacketKind::Ping => {
                 let nonce = packet.nonce()?;
@@ -202,17 +192,23 @@ fn session_reader(
                 session.send(&Packet::peers(&known_peers()))?;
             }
             PacketKind::Peers => {
-                let peers = packet.peer_list()?;
+                let list = packet.peer_list()?;
                 println!(
                     "[<] peers from {:016x} ({}): {}",
                     frame.origin,
                     remote,
-                    peers
-                        .iter()
+                    list.iter()
                         .map(|a| a.to_string())
                         .collect::<Vec<_>>()
                         .join(", ")
                 );
+                // новые адреса — кандидаты на подключение;
+                // таблица сама отфильтрует дубли и наш собственный адрес
+                peers::with_peers_mut(|t| {
+                    for addr in list {
+                        t.add(addr);
+                    }
+                });
             }
         }
     }
@@ -286,15 +282,17 @@ mod tests {
     fn status_only_moves_forward() {
         let status = Status::new();
 
-        status.advance(STATUS_SYNC);
+        assert!(status.advance(STATUS_SYNC));
         assert_eq!(status.get(), STATUS_SYNC);
 
         // попытка отката игнорируется
-        status.advance(STATUS_HANDSHAKE);
+        assert!(!status.advance(STATUS_HANDSHAKE));
         assert_eq!(status.get(), STATUS_SYNC);
 
-        status.advance(STATUS_ONLINE);
+        assert!(status.advance(STATUS_ONLINE));
         assert_eq!(status.get(), STATUS_ONLINE);
+        // повторный переход в тот же статус — не изменение
+        assert!(!status.advance(STATUS_ONLINE));
     }
 
     #[test]

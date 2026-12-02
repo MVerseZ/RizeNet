@@ -10,10 +10,19 @@ use std::time::Duration;
 const SERVER_ID: u64 = 0xAAAA;
 const CLIENT_ID: u64 = 0xBBBB;
 
-/// core::state — глобальный OnceLock на процесс: инициализируем один раз.
+/// Глобальные OnceLock на процесс: инициализируем один раз.
 fn setup() {
     static INIT: Once = Once::new();
-    INIT.call_once(|| core::state::init(1));
+    INIT.call_once(|| {
+        core::state::init(1);
+        core::peers::init_peers(
+            "127.0.0.1:65000".parse().unwrap(),
+            &[
+                "127.0.0.1:9091".parse().unwrap(),
+                "10.0.0.1:8080".parse().unwrap(),
+            ],
+        );
+    });
 }
 
 /// Поднимает listener на свободном порту.
@@ -147,4 +156,30 @@ fn second_connection_starts_own_handshake() {
             payload[0]
         );
     }
+}
+
+/// Пир с чужим chain_id: сервер обязан разорвать соединение,
+/// не переходя к стадии sync.
+#[test]
+fn wrong_chain_id_closes_connection() {
+    setup();
+    let addr = spawn_listener();
+    let mut client = connect(addr);
+
+    // доходим до стадии handshake
+    read_until_kind(&mut client, 0x01);
+    write_packet(&mut client, 1, 0x01, &0u64.to_be_bytes());
+    read_until_kind(&mut client, 0x02);
+
+    // шлём handshake с чужим chain_id (у сервера — 1)
+    write_packet(&mut client, 2, 0x02, &999u32.to_be_bytes());
+
+    // сервер закрывает соединение; sync (0x03) прийти не должен
+    while let Some((_, payload)) = read_frame(&mut client) {
+        assert_ne!(
+            payload[0], 0x03,
+            "сервер принял чужой chain_id и перешёл к sync"
+        );
+    }
+    // EOF — соединение закрыто, ожидаемое поведение
 }

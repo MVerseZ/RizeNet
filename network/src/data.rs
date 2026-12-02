@@ -219,6 +219,26 @@ impl Packet {
         Ok(u64::from_be_bytes(bytes))
     }
 
+    /// chain_id из пакета Handshake.
+    pub fn chain_id(&self) -> io::Result<u32> {
+        if self.kind != PacketKind::Handshake {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "chain_id вызван не для пакета Handshake",
+            ));
+        }
+        let bytes: [u8; 4] = self.data.as_slice().try_into().map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "Handshake: ожидается 4 байта chain_id, получено {}",
+                    self.data.len()
+                ),
+            )
+        })?;
+        Ok(u32::from_be_bytes(bytes))
+    }
+
     pub fn encode(&self) -> Vec<u8> {
         let mut buf = Vec::with_capacity(1 + self.data.len());
         buf.push(self.kind as u8);
@@ -303,10 +323,21 @@ mod tests {
         let handshake = Packet::handshake(st);
         assert_eq!(handshake.kind, PacketKind::Handshake);
         assert_eq!(handshake.data, 42u32.to_be_bytes());
+        assert_eq!(handshake.chain_id().unwrap(), 42);
 
         let sync = Packet::sync(st);
         assert_eq!(sync.kind, PacketKind::Sync);
         assert_eq!(sync.data, 42u32.to_be_bytes());
+    }
+
+    #[test]
+    fn chain_id_rejects_wrong_kind_and_length() {
+        assert!(Packet::sync(State { chain_id: 1 }).chain_id().is_err());
+        assert!(
+            Packet::new(PacketKind::Handshake, vec![1, 2])
+                .chain_id()
+                .is_err()
+        );
     }
 
     #[test]

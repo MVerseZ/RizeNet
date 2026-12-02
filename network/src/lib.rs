@@ -4,4 +4,4 @@ pub mod network;
 pub mod protocol;
 
 pub use http::start_http_listener;
-pub use network::{init_gossip, start_listener};
+pub use network::{gossip_loop, start_listener};
