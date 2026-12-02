@@ -2,6 +2,8 @@
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 /// Поднимает listener на свободном порту.
@@ -10,7 +12,9 @@ fn spawn_listener() -> SocketAddr {
     let addr = probe.local_addr().unwrap();
     drop(probe);
 
-    std::thread::spawn(move || network::start_http_listener(addr));
+    std::thread::spawn(move || {
+        network::start_http_listener(addr, Arc::new(AtomicBool::new(false)))
+    });
     std::thread::sleep(Duration::from_millis(200));
     addr
 }

@@ -3,6 +3,8 @@
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 /// Узел меньше мока: его исходящее соединение должно выжить.
@@ -35,7 +37,7 @@ fn write_prehandshake(stream: &mut TcpStream) {
 
 #[test]
 fn simultaneous_dial_keeps_single_connection() {
-    core::state::init(1);
+    rize_core::state::init(1);
 
     // мок-пир, к которому позвонит узел
     let mock_listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -46,9 +48,11 @@ fn simultaneous_dial_keeps_single_connection() {
     let node_addr = probe.local_addr().unwrap();
     drop(probe);
 
-    core::peers::init_peers(node_addr, &[mock_addr]);
-    std::thread::spawn(move || network::start_listener(node_addr, NODE_ID));
-    std::thread::spawn(move || network::gossip_loop(node_addr, NODE_ID));
+    rize_core::peers::init_peers(node_addr, &[mock_addr]);
+    let stop = Arc::new(AtomicBool::new(false));
+    let listener_stop = Arc::clone(&stop);
+    std::thread::spawn(move || network::start_listener(node_addr, NODE_ID, listener_stop));
+    std::thread::spawn(move || network::gossip_loop(node_addr, NODE_ID, stop));
 
     // соединение 1: узел позвонил моку; мок отвечает prehandshake,
     // чтобы сессия узла закрепилась за MOCK_ID

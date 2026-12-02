@@ -1,11 +1,14 @@
 use crate::data::{Frame, Packet, PacketKind};
+use crate::events::{self, NodeEvent};
 use crate::protocol::{read_frame, write_frame};
-use core::peers::{self, PeerState};
-use core::state::{self, STATUS_HANDSHAKE, STATUS_ONLINE, STATUS_PREHANDSHAKE, STATUS_SYNC, State};
+use rize_core::peers::{self, PeerState};
+use rize_core::state::{
+    self, STATUS_HANDSHAKE, STATUS_ONLINE, STATUS_PREHANDSHAKE, STATUS_SYNC, State,
+};
 use std::collections::HashMap;
 use std::io;
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::Duration;
@@ -29,13 +32,21 @@ pub fn known_peers() -> Vec<SocketAddr> {
 /// Как часто шлём пакет, пока соединение живо.
 const PACKET_INTERVAL: Duration = Duration::from_millis(500);
 
-/// Бесконечный цикл: подключается ко всем Known-пирам из таблицы,
+/// Спит `total`, просыпаясь каждые 100 мс проверить флаг остановки.
+fn sleep_or_stop(stop: &AtomicBool, total: Duration) {
+    let mut left = total;
+    while left > Duration::ZERO && !stop.load(Ordering::Relaxed) {
+        let step = left.min(Duration::from_millis(100));
+        thread::sleep(step);
+        left -= step;
+    }
+}
+
+/// Цикл до флага stop: подключается ко всем Known-пирам из таблицы,
 /// каждое соединение — в своём потоке. После разрыва пир возвращается
 /// в ротацию и будет переподключён на следующем проходе.
-pub fn gossip_loop(self_addr: SocketAddr, node_id: u64) {
-    println!("[*] gossip loop started, self {}", self_addr);
-
-    loop {
+pub fn gossip_loop(_self_addr: SocketAddr, node_id: u64, stop: Arc<AtomicBool>) {
+    while !stop.load(Ordering::Relaxed) {
         let free_slots = peers::with_peers(|t| MAX_OUTBOUND.saturating_sub(t.outbound_count()));
         if free_slots > 0 {
             let candidates = peers::with_peers(|t| t.candidates());
@@ -57,7 +68,7 @@ pub fn gossip_loop(self_addr: SocketAddr, node_id: u64) {
                 });
             }
         }
-        thread::sleep(GOSSIP_INTERVAL);
+        sleep_or_stop(&stop, GOSSIP_INTERVAL);
     }
 }
 
@@ -69,7 +80,6 @@ fn dial(addr: SocketAddr, node_id: u64) -> io::Result<SessionEnd> {
     stream.set_write_timeout(Some(Duration::from_secs(30)))?;
 
     peers::with_peers_mut(|t| t.mark(&addr, PeerState::Connected));
-    println!("[+] gossip-connect to {}", addr);
     run_session(stream, node_id, addr, true)
 }
 
@@ -109,19 +119,28 @@ struct Session {
     writer: Mutex<TcpStream>,
 }
 
-/// Активная сессия с пиром в реестре.
-struct ActiveSession {
-    session_id: u64,
-    /// клон сокета, чтобы принудительно закрыть проигравший дубль
-    stream: TcpStream,
+/// Реестр активных сессий: отсев дублей по node_id пира
+/// и принудительное закрытие сокетов при остановке узла.
+#[derive(Default)]
+struct Registry {
+    /// peer_id -> session_id: какая сессия обслуживает пира
+    by_peer: HashMap<u64, u64>,
+    /// session_id -> клон сокета
+    streams: HashMap<u64, TcpStream>,
 }
 
-/// Реестр активных сессий по node_id пира — для отсева дублей,
-/// когда оба узла позвонили друг другу одновременно.
-static ACTIVE_SESSIONS: OnceLock<Mutex<HashMap<u64, ActiveSession>>> = OnceLock::new();
+static REGISTRY: OnceLock<Mutex<Registry>> = OnceLock::new();
 
-fn active_sessions() -> &'static Mutex<HashMap<u64, ActiveSession>> {
-    ACTIVE_SESSIONS.get_or_init(|| Mutex::new(HashMap::new()))
+fn registry() -> &'static Mutex<Registry> {
+    REGISTRY.get_or_init(|| Mutex::new(Registry::default()))
+}
+
+/// Закрывает сокеты всех активных сессий (остановка узла).
+pub(crate) fn shutdown_all_sessions() {
+    let registry = registry().lock().unwrap();
+    for stream in registry.streams.values() {
+        let _ = stream.shutdown(Shutdown::Both);
+    }
 }
 
 static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
@@ -151,8 +170,8 @@ impl Session {
     /// node_id (обе стороны вычисляют это одинаково). Возвращает false,
     /// если текущая сессия проиграла и должна закрыться.
     fn claim_peer(&self, peer_id: u64) -> io::Result<bool> {
-        let mut registry = active_sessions().lock().unwrap();
-        if let Some(old) = registry.get(&peer_id) {
+        let mut registry = registry().lock().unwrap();
+        if let Some(&old_session) = registry.by_peer.get(&peer_id) {
             let keep = if self.outgoing {
                 self.node_id < peer_id
             } else {
@@ -162,33 +181,38 @@ impl Session {
                 return Ok(false);
             }
             // выживаем мы — закрываем старую сессию с этим пиром
-            let _ = old.stream.shutdown(Shutdown::Both);
+            if let Some(stream) = registry.streams.get(&old_session) {
+                let _ = stream.shutdown(Shutdown::Both);
+            }
         }
+        // регистрируем и сокет — вдруг сессия создана вне run_session (тесты)
         let stream = self.writer.lock().unwrap().try_clone()?;
-        registry.insert(
-            peer_id,
-            ActiveSession {
-                session_id: self.session_id,
-                stream,
-            },
-        );
+        registry.streams.entry(self.session_id).or_insert(stream);
+        registry.by_peer.insert(peer_id, self.session_id);
         self.peer_id.store(peer_id, Ordering::Relaxed);
         Ok(true)
     }
 
-    /// Снимает регистрацию, если слот всё ещё наш (дубль-победитель
-    /// мог уже занять его — тогда не трогаем).
-    fn release_peer(&self) {
+    /// Регистрирует сокет сессии, чтобы её можно было закрыть при stop.
+    fn register_stream(&self) -> io::Result<()> {
+        let stream = self.writer.lock().unwrap().try_clone()?;
+        registry()
+            .lock()
+            .unwrap()
+            .streams
+            .insert(self.session_id, stream);
+        Ok(())
+    }
+
+    /// Снимает регистрацию сессии: сокет и слот пира, если он всё ещё наш
+    /// (дубль-победитель мог уже занять его — тогда не трогаем).
+    fn release(&self) {
+        let mut registry = registry().lock().unwrap();
+        registry.streams.remove(&self.session_id);
+
         let peer_id = self.peer_id.load(Ordering::Relaxed);
-        if peer_id == 0 {
-            return;
-        }
-        let mut registry = active_sessions().lock().unwrap();
-        if registry
-            .get(&peer_id)
-            .is_some_and(|e| e.session_id == self.session_id)
-        {
-            registry.remove(&peer_id);
+        if peer_id != 0 && registry.by_peer.get(&peer_id) == Some(&self.session_id) {
+            registry.by_peer.remove(&peer_id);
         }
     }
 }
@@ -212,14 +236,21 @@ fn run_session(
     outgoing: bool,
 ) -> io::Result<SessionEnd> {
     let session = Arc::new(Session::new(node_id, outgoing, stream.try_clone()?)?);
+    session.register_stream()?;
+    events::emit(NodeEvent::Connected {
+        addr: remote.to_string(),
+        outgoing,
+    });
 
     let s = Arc::clone(&session);
     let writer_thread = thread::spawn(move || packet_loop(&s));
 
     let result = session_reader(&mut stream, remote, &session);
 
-    println!("[-] {} disconnected", remote);
-    session.release_peer();
+    session.release();
+    events::emit(NodeEvent::Disconnected {
+        addr: remote.to_string(),
+    });
     // закрываем сокет для всех клонов, иначе writer-поток продолжит
     // слать в ещё живое соединение и join зависнет
     let _ = stream.shutdown(Shutdown::Both);
@@ -242,71 +273,57 @@ fn session_reader(
     while let Some(frame) = read_frame(stream)? {
         // первый фрейм выдаёт node_id пира — проверяем на дубль
         if session.peer_id.load(Ordering::Relaxed) == 0 && !session.claim_peer(frame.origin)? {
-            println!(
-                "[-] duplicate connection to {:016x} ({}) dropped",
-                frame.origin, remote
-            );
+            events::emit(NodeEvent::DuplicateDropped {
+                peer_id: frame.origin,
+                addr: remote.to_string(),
+            });
             return Ok(SessionEnd::Duplicate);
         }
 
         let packet = Packet::decode(&frame.payload)?;
         match packet.kind {
             PacketKind::PreHandShake => {
-                println!("[<] prehandshake from {:016x} ({})", frame.origin, remote);
                 session.status.advance(STATUS_HANDSHAKE);
             }
             PacketKind::Handshake => {
                 let peer_chain = packet.chain_id()?;
                 let own_chain = state::with_state(|st| st.chain_id);
                 if peer_chain != own_chain {
+                    events::emit(NodeEvent::ChainIdMismatch {
+                        addr: remote.to_string(),
+                        peer_chain,
+                    });
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
                         format!("чужая сеть: chain_id пира {peer_chain}, наш {own_chain}"),
                     ));
                 }
-                println!("[<] handshake from {:016x} ({})", frame.origin, remote);
                 session.status.advance(STATUS_SYNC);
             }
             PacketKind::Sync => {
-                println!(
-                    "[<] sync from {:016x} ({}): {} bytes",
-                    frame.origin,
-                    remote,
-                    packet.data.len()
-                );
                 if session.status.advance(STATUS_ONLINE) {
+                    events::emit(NodeEvent::PeerOnline {
+                        peer_id: frame.origin,
+                        addr: remote.to_string(),
+                    });
                     // только что вышли в online — запросим у пира его узлы
                     session.send(&Packet::get_peers())?;
                 }
             }
             PacketKind::Ping => {
                 let nonce = packet.nonce()?;
-                println!("[<] ping from {:016x} ({})", frame.origin, remote);
                 session.send(&Packet::pong(nonce))?;
             }
-            PacketKind::Pong => {
-                println!(
-                    "[<] pong from {:016x} ({}): nonce {}",
-                    frame.origin,
-                    remote,
-                    packet.nonce()?
-                );
-            }
+            PacketKind::Pong => {}
             PacketKind::GetPeers => {
-                println!("[<] get_peers from {:016x} ({})", frame.origin, remote);
                 session.send(&Packet::peers(&known_peers()))?;
             }
             PacketKind::Peers => {
                 let list = packet.peer_list()?;
-                println!(
-                    "[<] peers from {:016x} ({}): {}",
-                    frame.origin,
-                    remote,
-                    list.iter()
-                        .map(|a| a.to_string())
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                );
+                events::emit(NodeEvent::PeersDiscovered {
+                    from: frame.origin,
+                    addrs: list.iter().map(|a| a.to_string()).collect(),
+                });
                 // новые адреса — кандидаты на подключение;
                 // таблица сама отфильтрует дубли и наш собственный адрес
                 peers::with_peers_mut(|t| {
@@ -347,20 +364,28 @@ fn packet_loop(session: &Arc<Session>) -> io::Result<()> {
     }
 }
 
-pub fn start_listener(addr: SocketAddr, node_id: u64) -> io::Result<()> {
+/// Принимает входящие соединения до флага stop.
+pub fn start_listener(addr: SocketAddr, node_id: u64, stop: Arc<AtomicBool>) -> io::Result<()> {
     let listener = TcpListener::bind(addr)?;
-    println!("[*] i am {} and listen {}", node_id, listener.local_addr()?);
+    listener.set_nonblocking(true)?;
+    events::emit(NodeEvent::Listening {
+        addr: listener.local_addr()?.to_string(),
+    });
 
-    for stream in listener.incoming() {
-        match stream {
-            Ok(stream) => {
+    while !stop.load(Ordering::Relaxed) {
+        match listener.accept() {
+            Ok((stream, _)) => {
+                stream.set_nonblocking(false)?;
                 thread::spawn(move || {
                     if let Err(e) = handle_connection(stream, node_id) {
                         eprintln!("connection error: {e:?}");
                     }
                 });
             }
-            Err(e) => println!("accept error: {e:?}"),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                thread::sleep(Duration::from_millis(50));
+            }
+            Err(e) => eprintln!("accept error: {e:?}"),
         }
     }
     Ok(())
@@ -435,9 +460,9 @@ mod tests {
     fn claim_and_release_frees_slot() {
         let (s, _peer) = session(1, true);
         assert!(s.claim_peer(0x1001).unwrap());
-        s.release_peer();
+        s.release();
 
-        assert!(active_sessions().lock().unwrap().get(&0x1001).is_none());
+        assert!(!registry().lock().unwrap().by_peer.contains_key(&0x1001));
     }
 
     #[test]

@@ -1,7 +1,13 @@
+uniffi::setup_scaffolding!();
+
 pub mod data;
+pub mod events;
 pub mod http;
 pub mod network;
+pub mod node;
 pub mod protocol;
 
+pub use events::{NodeEvent, NodeEventListener, set_event_listener};
 pub use http::start_http_listener;
 pub use network::{gossip_loop, start_listener};
+pub use node::{Node, NodeConfig, NodeError};

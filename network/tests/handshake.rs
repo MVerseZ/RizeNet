@@ -4,7 +4,9 @@
 
 use std::io::{Read, Write};
 use std::net::TcpStream;
+use std::sync::Arc;
 use std::sync::Once;
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 const SERVER_ID: u64 = 0xAAAA;
@@ -18,8 +20,8 @@ const CLIENT_C: u64 = 0xDDDD;
 fn setup() {
     static INIT: Once = Once::new();
     INIT.call_once(|| {
-        core::state::init(1);
-        core::peers::init_peers(
+        rize_core::state::init(1);
+        rize_core::peers::init_peers(
             "127.0.0.1:65000".parse().unwrap(),
             &[
                 "127.0.0.1:9091".parse().unwrap(),
@@ -35,7 +37,8 @@ fn spawn_listener() -> std::net::SocketAddr {
     let addr = probe.local_addr().unwrap();
     drop(probe);
 
-    std::thread::spawn(move || network::start_listener(addr, SERVER_ID));
+    let stop = Arc::new(AtomicBool::new(false));
+    std::thread::spawn(move || network::start_listener(addr, SERVER_ID, stop));
     std::thread::sleep(Duration::from_millis(200));
     addr
 }

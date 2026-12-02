@@ -3,7 +3,12 @@ name = "network"
 version = "0.1.0"
 edition = "2024"
 
+[lib]
+# rlib — для Rust-потребителей, cdylib/staticlib — для UniFFI-привязок
+crate-type = ["rlib", "cdylib", "staticlib"]
+
 [dependencies]
-core = { path = "../core" }
+rize-core = { path = "../core" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+uniffi = { version = "0.33.0", features = ["cli"] }

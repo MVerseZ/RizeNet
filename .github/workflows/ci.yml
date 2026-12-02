@@ -44,3 +44,24 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo build --workspace
       - run: cargo test --workspace
+
+  bindings:
+    name: uniffi bindings
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build -p network
+      - name: generate Kotlin bindings
+        run: |
+          cargo run -q -p network --bin uniffi-bindgen -- generate \
+            --library target/debug/libnetwork.so \
+            --language kotlin --no-format \
+            --out-dir "$RUNNER_TEMP/bindings/kotlin"
+      - name: generate Swift bindings
+        run: |
+          cargo run -q -p network --bin uniffi-bindgen -- generate \
+            --library target/debug/libnetwork.so \
+            --language swift \
+            --out-dir "$RUNNER_TEMP/bindings/swift"

@@ -4,7 +4,7 @@ use std::io;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use core::state::State;
+use rize_core::state::State;
 
 /// Кадр — единица обмена по сети.
 /// Заголовок на wire: `[origin u64][seq u64][payload_len u32]`, далее payload.

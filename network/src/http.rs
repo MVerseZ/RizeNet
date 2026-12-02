@@ -8,11 +8,15 @@
 
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::Duration;
 
 use serde::Deserialize;
 use serde_json::{Value, json};
+
+use crate::events::{self, NodeEvent};
 
 /// Верхний предел заголовков запроса.
 const MAX_HEADERS: usize = 8 * 1024;
@@ -30,20 +34,28 @@ struct RpcRequest {
     params: Value,
 }
 
-pub fn start_http_listener(addr: SocketAddr) -> io::Result<()> {
+/// Принимает HTTP-соединения до флага stop.
+pub fn start_http_listener(addr: SocketAddr, stop: Arc<AtomicBool>) -> io::Result<()> {
     let listener = TcpListener::bind(addr)?;
-    println!("[*] http listen {}", listener.local_addr()?);
+    listener.set_nonblocking(true)?;
+    events::emit(NodeEvent::HttpListening {
+        addr: listener.local_addr()?.to_string(),
+    });
 
-    for stream in listener.incoming() {
-        match stream {
-            Ok(s) => {
+    while !stop.load(Ordering::Relaxed) {
+        match listener.accept() {
+            Ok((s, _)) => {
+                s.set_nonblocking(false)?;
                 thread::spawn(move || {
                     if let Err(e) = handle(s) {
                         eprintln!("http connection error: {e:?}");
                     }
                 });
             }
-            Err(e) => println!("http accept error: {e:?}"),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                thread::sleep(Duration::from_millis(50));
+            }
+            Err(e) => eprintln!("http accept error: {e:?}"),
         }
     }
     Ok(())

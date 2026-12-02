@@ -3,6 +3,8 @@
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::sync::mpsc;
 use std::time::Duration;
 
@@ -46,7 +48,7 @@ fn read_until_kind(stream: &mut TcpStream, want: u8) {
 
 #[test]
 fn node_discovers_peer_via_peers_packet() {
-    core::state::init(1);
+    rize_core::state::init(1);
 
     // два мок-пира: seed и тот, которого узел пока не знает
     let seed_listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -56,7 +58,7 @@ fn node_discovers_peer_via_peers_packet() {
 
     // self-адрес узла фиктивный, лишь бы не пересекался с моками
     let self_addr = SocketAddr::from(([127, 0, 0, 1], 1));
-    core::peers::init_peers(self_addr, &[seed_addr]);
+    rize_core::peers::init_peers(self_addr, &[seed_addr]);
 
     // второй мок-пир просто ждёт входящего соединения от узла
     let (tx, rx) = mpsc::channel();
@@ -66,7 +68,9 @@ fn node_discovers_peer_via_peers_packet() {
         }
     });
 
-    std::thread::spawn(move || network::gossip_loop(self_addr, NODE_ID));
+    std::thread::spawn(move || {
+        network::gossip_loop(self_addr, NODE_ID, Arc::new(AtomicBool::new(false)))
+    });
 
     // seed-пир принимает узел и проходит с ним рукопожатие
     let (mut s, _) = seed_listener.accept().unwrap();
