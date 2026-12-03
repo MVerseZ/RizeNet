@@ -759,6 +759,8 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_network_checksum_method_node_is_running(
     ): Int
+    external fun uniffi_network_checksum_method_node_network_changed(
+    ): Int
     external fun uniffi_network_checksum_method_node_node_id(
     ): Int
     external fun uniffi_network_checksum_method_node_send_message(
@@ -809,6 +811,8 @@ internal object UniffiLib {
     ): RustBuffer.ByValue
     external fun uniffi_network_fn_method_node_is_running(`ptr`: Long,uniffi_out_err: Pointer, 
     ): Byte
+    external fun uniffi_network_fn_method_node_network_changed(`ptr`: Long,uniffi_out_err: Pointer, 
+    ): Unit
     external fun uniffi_network_fn_method_node_node_id(`ptr`: Long,uniffi_out_err: Pointer, 
     ): Long
     external fun uniffi_network_fn_method_node_send_message(`ptr`: Long,`to`: Long,`text`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
@@ -944,6 +948,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_network_checksum_method_node_is_running() and 0xFFFF) != 53803) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_network_checksum_method_node_network_changed() and 0xFFFF) != 13539) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_network_checksum_method_node_node_id() and 0xFFFF) != 44334) {
@@ -1420,6 +1427,13 @@ public interface NodeInterface {
     
     fun `isRunning`(): kotlin.Boolean
     
+    /**
+     * Смена сети (Wi-Fi <-> LTE, пробуждение из сна): рвёт мёртвые
+     * сессии и немедленно переподключается к пирам. Мобильное
+     * приложение вызывает это из callback'а изменения связности.
+     */
+    fun `networkChanged`()
+    
     fun `nodeId`(): kotlin.ULong
     
     /**
@@ -1603,6 +1617,23 @@ open class Node: Disposable, AutoCloseable, NodeInterface
     }
     )
     }
+    
+
+    
+    /**
+     * Смена сети (Wi-Fi <-> LTE, пробуждение из сна): рвёт мёртвые
+     * сессии и немедленно переподключается к пирам. Мобильное
+     * приложение вызывает это из callback'а изменения связности.
+     */override fun `networkChanged`()
+        = 
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_network_fn_method_node_network_changed(
+        it,
+        _status)
+}
+    }
+    
     
 
     override fun `nodeId`(): kotlin.ULong {

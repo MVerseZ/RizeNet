@@ -97,6 +97,16 @@ impl PeerTable {
         self.mark(addr, PeerState::Known);
     }
 
+    /// Возвращает в ротацию всех Connecting/Connected (смена сети:
+    /// все соединения мертвы, дозваниваемся заново). Dead не трогаем.
+    pub fn release_all(&mut self) {
+        for entry in self.peers.values_mut() {
+            if entry.state == PeerState::Connecting || entry.state == PeerState::Connected {
+                entry.state = PeerState::Known;
+            }
+        }
+    }
+
     /// Оживляет Dead-пира: например, он сам подключился к нам.
     /// Возвращает true, если пир был Dead и стал Known.
     pub fn revive(&mut self, addr: &SocketAddr) -> bool {
@@ -268,6 +278,26 @@ mod tests {
         // чужой Peers-список с тем же адресом не воскрешает пира
         t.add(addr(2));
         assert!(t.candidates().is_empty());
+    }
+
+    #[test]
+    fn release_all_returns_connected_to_rotation() {
+        let mut t = PeerTable::new(addr(1));
+        t.add(addr(2));
+        t.add(addr(3));
+        t.add(addr(4));
+        t.mark(&addr(2), PeerState::Connected);
+        t.mark(&addr(3), PeerState::Connecting);
+        for _ in 0..MAX_DIAL_ATTEMPTS {
+            t.dial_failed(&addr(4));
+        }
+
+        t.release_all();
+        // живые вернулись в ротацию, Dead остался мёртвым
+        let mut candidates = t.candidates();
+        candidates.sort();
+        assert_eq!(candidates, vec![addr(2), addr(3)]);
+        assert_eq!(t.outbound_count(), 0);
     }
 
     #[test]

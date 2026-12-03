@@ -624,6 +624,13 @@ public protocol NodeProtocol: AnyObject, Sendable {
     
     func isRunning()  -> Bool
     
+    /**
+     * Смена сети (Wi-Fi <-> LTE, пробуждение из сна): рвёт мёртвые
+     * сессии и немедленно переподключается к пирам. Мобильное
+     * приложение вызывает это из callback'а изменения связности.
+     */
+    func networkChanged() 
+    
     func nodeId()  -> UInt64
     
     /**
@@ -758,6 +765,19 @@ open func isRunning() -> Bool  {
             self.uniffiCloneHandle(),uniffiCallStatus
     )
 })
+}
+    
+    /**
+     * Смена сети (Wi-Fi <-> LTE, пробуждение из сна): рвёт мёртвые
+     * сессии и немедленно переподключается к пирам. Мобильное
+     * приложение вызывает это из callback'а изменения связности.
+     */
+open func networkChanged()  {try! rustCall() {
+        uniffiCallStatus in
+    uniffi_network_fn_method_node_network_changed(
+            self.uniffiCloneHandle(),uniffiCallStatus
+    )
+}
 }
     
 open func nodeId() -> UInt64  {
@@ -1567,6 +1587,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_network_checksum_method_node_is_running() != 53803) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_network_checksum_method_node_network_changed() != 13539) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_network_checksum_method_node_node_id() != 44334) {

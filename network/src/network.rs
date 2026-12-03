@@ -32,16 +32,6 @@ pub fn known_peers() -> Vec<SocketAddr> {
 /// Как часто шлём пакет, пока соединение живо.
 const PACKET_INTERVAL: Duration = Duration::from_millis(500);
 
-/// Спит `total`, просыпаясь каждые 100 мс проверить флаг остановки.
-fn sleep_or_stop(stop: &AtomicBool, total: Duration) {
-    let mut left = total;
-    while left > Duration::ZERO && !stop.load(Ordering::Relaxed) {
-        let step = left.min(Duration::from_millis(100));
-        thread::sleep(step);
-        left -= step;
-    }
-}
-
 /// Цикл до флага stop: подключается ко всем Known-пирам из таблицы,
 /// каждое соединение — в своём потоке. После разрыва пир возвращается
 /// в ротацию и будет переподключён на следующем проходе.
@@ -85,7 +75,16 @@ pub fn gossip_loop(
                 );
             }
         }
-        sleep_or_stop(&stop, GOSSIP_INTERVAL);
+        // спим до следующего прохода, но просыпаемся мгновенно
+        // по сигналу смены сети (network_changed)
+        let mut slept = Duration::ZERO;
+        while slept < GOSSIP_INTERVAL {
+            if stop.load(Ordering::Relaxed) || GOSSIP_KICK.swap(false, Ordering::Relaxed) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(100));
+            slept += Duration::from_millis(100);
+        }
     }
 }
 
@@ -1158,6 +1157,19 @@ fn session_reader(
         }
     }
     Ok(SessionEnd::Closed)
+}
+
+/// Сигнал gossip-циклу «проснись немедленно» (смена сети).
+static GOSSIP_KICK: AtomicBool = AtomicBool::new(false);
+
+/// Смена сети (Wi-Fi <-> LTE, пробуждение): все TCP-сессии мертвы.
+/// Рвём их сразу и будим gossip-цикл — переподключение за доли секунды
+/// вместо ожидания таймаутов чтения (60 с) и интервала цикла (5 с).
+/// Мобильное приложение вызывает это из callback'а изменения связности.
+pub fn network_changed() {
+    shutdown_all_sessions();
+    peers::with_peers_mut(|t| t.release_all());
+    GOSSIP_KICK.store(true, Ordering::Relaxed);
 }
 
 /// Интервал keepalive по возрасту сессии: свежие сессии пингуются

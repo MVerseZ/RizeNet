@@ -289,6 +289,11 @@ RustBuffer uniffi_network_fn_method_node_connected_peers(uint64_t ptr, RustCallS
 int8_t uniffi_network_fn_method_node_is_running(uint64_t ptr, RustCallStatus *_Nonnull out_status
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_NETWORK_FN_METHOD_NODE_NETWORK_CHANGED
+#define UNIFFI_FFIDEF_UNIFFI_NETWORK_FN_METHOD_NODE_NETWORK_CHANGED
+void uniffi_network_fn_method_node_network_changed(uint64_t ptr, RustCallStatus *_Nonnull out_status
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_NETWORK_FN_METHOD_NODE_NODE_ID
 #define UNIFFI_FFIDEF_UNIFFI_NETWORK_FN_METHOD_NODE_NODE_ID
 uint64_t uniffi_network_fn_method_node_node_id(uint64_t ptr, RustCallStatus *_Nonnull out_status
@@ -588,6 +593,12 @@ uint16_t uniffi_network_checksum_method_node_connected_peers(void
 #ifndef UNIFFI_FFIDEF_UNIFFI_NETWORK_CHECKSUM_METHOD_NODE_IS_RUNNING
 #define UNIFFI_FFIDEF_UNIFFI_NETWORK_CHECKSUM_METHOD_NODE_IS_RUNNING
 uint16_t uniffi_network_checksum_method_node_is_running(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_NETWORK_CHECKSUM_METHOD_NODE_NETWORK_CHANGED
+#define UNIFFI_FFIDEF_UNIFFI_NETWORK_CHECKSUM_METHOD_NODE_NETWORK_CHANGED
+uint16_t uniffi_network_checksum_method_node_network_changed(void
     
 );
 #endif
