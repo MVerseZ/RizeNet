@@ -66,16 +66,19 @@ fn main() -> io::Result<()> {
         }
     };
     node.set_listener(Box::new(|event| println!("[event] {event:?}")));
-    network::set_packet_tracer(Some(std::sync::Arc::new(|t: network::PacketTrace| {
-        let arrow = match t.direction {
-            network::PacketDirection::Out => "->",
-            network::PacketDirection::In => "<-",
-        };
-        println!(
-            "[{arrow}] {} {} #{} ({} байт)",
-            t.addr, t.kind, t.seq, t.len
-        );
-    })));
+    // трассировка каждого пакета — только по флагу -debug
+    if std::env::args().any(|a| a == "-debug") {
+        network::set_packet_tracer(Some(std::sync::Arc::new(|t: network::PacketTrace| {
+            let arrow = match t.direction {
+                network::PacketDirection::Out => "->",
+                network::PacketDirection::In => "<-",
+            };
+            println!(
+                "[{arrow}] {} {} #{} ({} байт)",
+                t.addr, t.kind, t.seq, t.len
+            );
+        })));
+    }
     node.start()?;
     println!("[*] node {:016x} started", node.node_id());
 
