@@ -493,6 +493,22 @@ private let UNIFFI_CALLBACK_UNEXPECTED_ERROR: Int32 = 2
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterUInt8: FfiConverterPrimitive {
+    typealias FfiType = UInt8
+    typealias SwiftType = UInt8
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> UInt8 {
+        return try lift(readInt(&buf))
+    }
+
+    public static func write(_ value: UInt8, into buf: inout [UInt8]) {
+        writeInt(&buf, lower(value))
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterUInt32: FfiConverterPrimitive {
     typealias FfiType = UInt32
     typealias SwiftType = UInt32
@@ -601,6 +617,11 @@ fileprivate struct FfiConverterString: FfiConverter {
  */
 public protocol NodeProtocol: AnyObject, Sendable {
     
+    /**
+     * Список активных соединений узла.
+     */
+    func connectedPeers()  -> [PeerInfo]
+    
     func isRunning()  -> Bool
     
     func nodeId()  -> UInt64
@@ -700,6 +721,18 @@ public convenience init(config: NodeConfig) {
 
     
 
+    
+    /**
+     * Список активных соединений узла.
+     */
+open func connectedPeers() -> [PeerInfo]  {
+    return try!  FfiConverterSequenceTypePeerInfo.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_network_fn_method_node_connected_peers(
+            self.uniffiCloneHandle(),uniffiCallStatus
+    )
+})
+}
     
 open func isRunning() -> Bool  {
     return try!  FfiConverterBool.lift(try! rustCall() {
@@ -914,6 +947,95 @@ public func FfiConverterTypeNodeConfig_lift(_ buf: RustBuffer) throws -> NodeCon
 
 
 /**
+ * Информация об активном соединении с пиром.
+ */
+public struct PeerInfo: Equatable, Hashable {
+    /**
+     * node_id пира (0 — рукопожатие ещё не началось)
+     */
+    public var peerId: UInt64
+    /**
+     * адрес пира на другом конце соединения
+     */
+    public var addr: String
+    /**
+     * true — соединение исходящее (мы позвонили)
+     */
+    public var outgoing: Bool
+    /**
+     * стадия автомата сессии (1..4, 4 = online)
+     */
+    public var status: UInt8
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(
+        /**
+         * node_id пира (0 — рукопожатие ещё не началось)
+         */peerId: UInt64, 
+        /**
+         * адрес пира на другом конце соединения
+         */addr: String, 
+        /**
+         * true — соединение исходящее (мы позвонили)
+         */outgoing: Bool, 
+        /**
+         * стадия автомата сессии (1..4, 4 = online)
+         */status: UInt8) {
+        self.peerId = peerId
+        self.addr = addr
+        self.outgoing = outgoing
+        self.status = status
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension PeerInfo: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypePeerInfo: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> PeerInfo {
+        return
+            try PeerInfo(
+                peerId: FfiConverterUInt64.read(from: &buf), 
+                addr: FfiConverterString.read(from: &buf), 
+                outgoing: FfiConverterBool.read(from: &buf), 
+                status: FfiConverterUInt8.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: PeerInfo, into buf: inout [UInt8]) {
+        FfiConverterUInt64.write(value.peerId, into: &buf)
+        FfiConverterString.write(value.addr, into: &buf)
+        FfiConverterBool.write(value.outgoing, into: &buf)
+        FfiConverterUInt8.write(value.status, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypePeerInfo_lift(_ buf: RustBuffer) throws -> PeerInfo {
+    return try FfiConverterTypePeerInfo.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypePeerInfo_lower(_ value: PeerInfo) -> RustBuffer {
+    return FfiConverterTypePeerInfo.lower(value)
+}
+
+
+/**
  * Ошибка запуска узла.
  */
 public 
@@ -1054,6 +1176,11 @@ public enum NodeEvent: Equatable, Hashable {
      */
     case messageReceived(from: UInt64, text: String
     )
+    /**
+     * Dead-пир сам подключился к нам и ожил в таблице
+     */
+    case peerRevived(addr: String
+    )
 
 
 
@@ -1100,6 +1227,9 @@ public struct FfiConverterTypeNodeEvent: FfiConverterRustBuffer {
         )
         
         case 9: return .messageReceived(from: try FfiConverterUInt64.read(from: &buf), text: try FfiConverterString.read(from: &buf)
+        )
+        
+        case 10: return .peerRevived(addr: try FfiConverterString.read(from: &buf)
         )
         
         default: throw UniffiInternalError.unexpectedEnumCase
@@ -1159,6 +1289,11 @@ public struct FfiConverterTypeNodeEvent: FfiConverterRustBuffer {
             writeInt(&buf, Int32(9))
             FfiConverterUInt64.write(from, into: &buf)
             FfiConverterString.write(text, into: &buf)
+            
+        
+        case let .peerRevived(addr):
+            writeInt(&buf, Int32(10))
+            FfiConverterString.write(addr, into: &buf)
             
         }
     }
@@ -1346,6 +1481,31 @@ fileprivate struct FfiConverterSequenceString: FfiConverterRustBuffer {
     }
 }
 
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypePeerInfo: FfiConverterRustBuffer {
+    typealias SwiftType = [PeerInfo]
+
+    public static func write(_ value: [PeerInfo], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypePeerInfo.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [PeerInfo] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [PeerInfo]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypePeerInfo.read(from: &buf))
+        }
+        return seq
+    }
+}
+
 private enum InitializationResult {
     case ok
     case contractVersionMismatch
@@ -1360,6 +1520,9 @@ private let initializationResult: InitializationResult = {
     let scaffolding_contract_version = ffi_network_uniffi_contract_version()
     if bindings_contract_version != scaffolding_contract_version {
         return InitializationResult.contractVersionMismatch
+    }
+    if (uniffi_network_checksum_method_node_connected_peers() != 7882) {
+        return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_network_checksum_method_node_is_running() != 53803) {
         return InitializationResult.apiChecksumMismatch

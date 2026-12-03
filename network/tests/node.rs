@@ -65,34 +65,56 @@ fn wait_event(
     panic!("не дождались события: {what}");
 }
 
+/// Короткое ожидание события — для проверки, что порт удалось занять.
+fn try_wait_event(rx: &mpsc::Receiver<NodeEvent>, pred: impl Fn(&NodeEvent) -> bool) -> bool {
+    for _ in 0..20 {
+        match rx.recv_timeout(Duration::from_secs(2)) {
+            Ok(event) if pred(&event) => return true,
+            Ok(_) => continue,
+            Err(_) => return false,
+        }
+    }
+    false
+}
+
+/// Поднимает узел на свободных портах. Параллельные тестовые бинарники
+/// могут перехватить порт между пробой и bind — тогда пробуем другие.
+fn start_node() -> (
+    std::sync::Arc<network::Node>,
+    mpsc::Receiver<NodeEvent>,
+    SocketAddr,
+    SocketAddr,
+) {
+    for _ in 0..5 {
+        let listen_addr = free_addr();
+        let http_addr = free_addr();
+
+        let node = Node::new(NodeConfig {
+            chain_id: 1,
+            listen_addr: listen_addr.to_string(),
+            http_addr: http_addr.to_string(),
+            seeds: vec![],
+        });
+        let (tx, rx) = mpsc::channel();
+        node.set_listener(Box::new(move |event: NodeEvent| {
+            let _ = tx.send(event);
+        }));
+        node.start().unwrap();
+
+        let p2p_ok = try_wait_event(&rx, |e| matches!(e, NodeEvent::Listening { .. }));
+        let http_ok = try_wait_event(&rx, |e| matches!(e, NodeEvent::HttpListening { .. }));
+        if p2p_ok && http_ok {
+            return (node, rx, listen_addr, http_addr);
+        }
+        node.stop();
+    }
+    panic!("не удалось поднять узел: порты перехватываются параллельными тестами");
+}
+
 #[test]
 fn node_starts_serves_and_stops() {
-    let listen_addr = free_addr();
-    let http_addr = free_addr();
-
-    let node = Node::new(NodeConfig {
-        chain_id: 1,
-        listen_addr: listen_addr.to_string(),
-        http_addr: http_addr.to_string(),
-        seeds: vec![],
-    });
-
-    let (tx, rx) = mpsc::channel();
-    node.set_listener(Box::new(move |event: NodeEvent| {
-        let _ = tx.send(event);
-    }));
-
-    assert!(!node.is_running());
-    node.start().unwrap();
+    let (node, rx, listen_addr, http_addr) = start_node();
     assert!(node.is_running());
-
-    // события о поднятых listener'ах
-    wait_event(&rx, "Listening", |e| {
-        matches!(e, NodeEvent::Listening { .. })
-    });
-    wait_event(&rx, "HttpListening", |e| {
-        matches!(e, NodeEvent::HttpListening { .. })
-    });
 
     // P2P: клиент проходит рукопожатие до online
     let mut p2p = TcpStream::connect(listen_addr).unwrap();

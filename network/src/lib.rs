@@ -7,7 +7,10 @@ pub mod network;
 pub mod node;
 pub mod protocol;
 
-pub use events::{NodeEvent, NodeEventListener, set_event_listener};
+pub use events::{
+    NodeEvent, NodeEventListener, PacketDirection, PacketTrace, set_event_listener,
+    set_packet_tracer,
+};
 pub use http::start_http_listener;
-pub use network::{gossip_loop, send_message_to, start_listener};
+pub use network::{PeerInfo, connected_peers, gossip_loop, send_message_to, start_listener};
 pub use node::{Node, NodeConfig, NodeError};

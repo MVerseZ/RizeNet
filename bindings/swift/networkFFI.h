@@ -274,6 +274,11 @@ void uniffi_network_fn_free_node(uint64_t handle, RustCallStatus *_Nonnull out_s
 uint64_t uniffi_network_fn_constructor_node_new(RustBuffer config, RustCallStatus *_Nonnull out_status
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_NETWORK_FN_METHOD_NODE_CONNECTED_PEERS
+#define UNIFFI_FFIDEF_UNIFFI_NETWORK_FN_METHOD_NODE_CONNECTED_PEERS
+RustBuffer uniffi_network_fn_method_node_connected_peers(uint64_t ptr, RustCallStatus *_Nonnull out_status
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_NETWORK_FN_METHOD_NODE_IS_RUNNING
 #define UNIFFI_FFIDEF_UNIFFI_NETWORK_FN_METHOD_NODE_IS_RUNNING
 int8_t uniffi_network_fn_method_node_is_running(uint64_t ptr, RustCallStatus *_Nonnull out_status
@@ -567,6 +572,12 @@ void ffi_network_rust_future_free_void(uint64_t handle
 #ifndef UNIFFI_FFIDEF_FFI_NETWORK_RUST_FUTURE_COMPLETE_VOID
 #define UNIFFI_FFIDEF_FFI_NETWORK_RUST_FUTURE_COMPLETE_VOID
 void ffi_network_rust_future_complete_void(uint64_t handle, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_NETWORK_CHECKSUM_METHOD_NODE_CONNECTED_PEERS
+#define UNIFFI_FFIDEF_UNIFFI_NETWORK_CHECKSUM_METHOD_NODE_CONNECTED_PEERS
+uint16_t uniffi_network_checksum_method_node_connected_peers(void
+    
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_NETWORK_CHECKSUM_METHOD_NODE_IS_RUNNING

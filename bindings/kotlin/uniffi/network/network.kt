@@ -755,6 +755,8 @@ internal object IntegrityCheckingUniffiLib {
     }
 
     internal fun ensureInitialized() = Unit
+    external fun uniffi_network_checksum_method_node_connected_peers(
+    ): Int
     external fun uniffi_network_checksum_method_node_is_running(
     ): Int
     external fun uniffi_network_checksum_method_node_node_id(
@@ -799,6 +801,8 @@ internal object UniffiLib {
     ): Unit
     external fun uniffi_network_fn_constructor_node_new(`config`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Long
+    external fun uniffi_network_fn_method_node_connected_peers(`ptr`: Long,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
     external fun uniffi_network_fn_method_node_is_running(`ptr`: Long,uniffi_out_err: Pointer, 
     ): Byte
     external fun uniffi_network_fn_method_node_node_id(`ptr`: Long,uniffi_out_err: Pointer, 
@@ -932,6 +936,9 @@ private fun uniffiCheckContractApiVersion(lib: IntegrityCheckingUniffiLib) {
 }
 @Suppress("UNUSED_PARAMETER")
 private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
+    if ((lib.uniffi_network_checksum_method_node_connected_peers() and 0xFFFF) != 7882) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if ((lib.uniffi_network_checksum_method_node_is_running() and 0xFFFF) != 53803) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -1142,6 +1149,33 @@ private class JavaLangRefCleanable(
     val cleanable: java.lang.ref.Cleaner.Cleanable
 ) : UniffiCleaner.Cleanable {
     override fun clean() = cleanable.clean()
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterUByte: FfiConverter<UByte, Byte> {
+    override fun lift(value: Byte): UByte {
+        return value.toUByte()
+    }
+
+    fun lift(value: Int): UByte {
+        return value.toUByte()
+    }
+
+    override fun read(buf: ByteBuffer): UByte {
+        return lift(buf.get())
+    }
+
+    override fun lower(value: UByte): Byte {
+        return value.toByte()
+    }
+
+    override fun allocationSize(value: UByte) = 1UL
+
+    override fun write(value: UByte, buf: ByteBuffer) {
+        buf.put(value.toByte())
+    }
 }
 
 /**
@@ -1372,6 +1406,11 @@ public object FfiConverterString: FfiConverter<String, RustBuffer.ByValue> {
  */
 public interface NodeInterface {
     
+    /**
+     * Список активных соединений узла.
+     */
+    fun `connectedPeers`(): List<PeerInfo>
+    
     fun `isRunning`(): kotlin.Boolean
     
     fun `nodeId`(): kotlin.ULong
@@ -1526,6 +1565,22 @@ open class Node: Disposable, AutoCloseable, NodeInterface
             }
         }
     }
+
+    
+    /**
+     * Список активных соединений узла.
+     */override fun `connectedPeers`(): List<PeerInfo> {
+            return FfiConverterSequenceTypePeerInfo.lift(
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_network_fn_method_node_connected_peers(
+        it,
+        _status)
+}
+    }
+    )
+    }
+    
 
     override fun `isRunning`(): kotlin.Boolean {
             return FfiConverterBoolean.lift(
@@ -1725,6 +1780,69 @@ public object FfiConverterTypeNodeConfig: FfiConverterRustBuffer<NodeConfig> {
             FfiConverterString.write(value.`listenAddr`, buf)
             FfiConverterString.write(value.`httpAddr`, buf)
             FfiConverterSequenceString.write(value.`seeds`, buf)
+    }
+}
+
+
+
+/**
+ * Информация об активном соединении с пиром.
+ */
+data class PeerInfo (
+    /**
+     * node_id пира (0 — рукопожатие ещё не началось)
+     */
+    var `peerId`: kotlin.ULong
+    , 
+    /**
+     * адрес пира на другом конце соединения
+     */
+    var `addr`: kotlin.String
+    , 
+    /**
+     * true — соединение исходящее (мы позвонили)
+     */
+    var `outgoing`: kotlin.Boolean
+    , 
+    /**
+     * стадия автомата сессии (1..4, 4 = online)
+     */
+    var `status`: kotlin.UByte
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypePeerInfo: FfiConverterRustBuffer<PeerInfo> {
+    override fun read(buf: ByteBuffer): PeerInfo {
+        return PeerInfo(
+            FfiConverterULong.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterUByte.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: PeerInfo) = (
+            FfiConverterULong.allocationSize(value.`peerId`) +
+            FfiConverterString.allocationSize(value.`addr`) +
+            FfiConverterBoolean.allocationSize(value.`outgoing`) +
+            FfiConverterUByte.allocationSize(value.`status`)
+    )
+
+    override fun write(value: PeerInfo, buf: ByteBuffer) {
+            FfiConverterULong.write(value.`peerId`, buf)
+            FfiConverterString.write(value.`addr`, buf)
+            FfiConverterBoolean.write(value.`outgoing`, buf)
+            FfiConverterUByte.write(value.`status`, buf)
     }
 }
 
@@ -1935,6 +2053,18 @@ sealed class NodeEvent {
         companion object
     }
     
+    /**
+     * Dead-пир сам подключился к нам и ожил в таблице
+     */
+    data class PeerRevived(
+        val `addr`: kotlin.String) : NodeEvent()
+        
+    {
+        
+
+        companion object
+    }
+    
 
     
 
@@ -1982,6 +2112,9 @@ public object FfiConverterTypeNodeEvent : FfiConverterRustBuffer<NodeEvent>{
                 )
             9 -> NodeEvent.MessageReceived(
                 FfiConverterULong.read(buf),
+                FfiConverterString.read(buf),
+                )
+            10 -> NodeEvent.PeerRevived(
                 FfiConverterString.read(buf),
                 )
             else -> throw RuntimeException("invalid enum value, something is very wrong!!")
@@ -2058,6 +2191,13 @@ public object FfiConverterTypeNodeEvent : FfiConverterRustBuffer<NodeEvent>{
                 + FfiConverterString.allocationSize(value.`text`)
             )
         }
+        is NodeEvent.PeerRevived -> {
+            // Add the size for the Int that specifies the variant plus the size needed for all fields
+            (
+                4UL
+                + FfiConverterString.allocationSize(value.`addr`)
+            )
+        }
     }
 
     override fun write(value: NodeEvent, buf: ByteBuffer) {
@@ -2111,6 +2251,11 @@ public object FfiConverterTypeNodeEvent : FfiConverterRustBuffer<NodeEvent>{
                 buf.putInt(9)
                 FfiConverterULong.write(value.`from`, buf)
                 FfiConverterString.write(value.`text`, buf)
+                Unit
+            }
+            is NodeEvent.PeerRevived -> {
+                buf.putInt(10)
+                FfiConverterString.write(value.`addr`, buf)
                 Unit
             }
         }.let { /* this makes the `when` an expression, which ensures it is exhaustive */ }
@@ -2207,6 +2352,34 @@ public object FfiConverterSequenceString: FfiConverterRustBuffer<List<kotlin.Str
         buf.putInt(value.size)
         value.iterator().forEach {
             FfiConverterString.write(it, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterSequenceTypePeerInfo: FfiConverterRustBuffer<List<PeerInfo>> {
+    override fun read(buf: ByteBuffer): List<PeerInfo> {
+        val len = buf.getInt()
+        return List<PeerInfo>(len) {
+            FfiConverterTypePeerInfo.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<PeerInfo>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypePeerInfo.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<PeerInfo>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypePeerInfo.write(it, buf)
         }
     }
 }

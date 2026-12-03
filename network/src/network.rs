@@ -1,5 +1,5 @@
 use crate::data::{Frame, Packet, PacketKind};
-use crate::events::{self, NodeEvent};
+use crate::events::{self, NodeEvent, PacketDirection, PacketTrace};
 use crate::protocol::{read_frame, write_frame};
 use rize_core::peers::{self, PeerState};
 use rize_core::state::{
@@ -120,6 +120,8 @@ struct Session {
     session_id: u64,
     /// true, если это исходящее соединение (мы позвонили пиру)
     outgoing: bool,
+    /// адрес пира на другом конце
+    remote: SocketAddr,
     /// наш listen-порт — сообщаем пиру в prehandshake
     listen_port: u16,
     /// node_id пира, за которым закреплена сессия (0 — ещё не известен)
@@ -221,14 +223,50 @@ pub fn send_message_to(to: u64, text: &str) -> usize {
     send_to_online_sessions(&Packet::message(id, to, text), None)
 }
 
+/// Информация об активном соединении с пиром.
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct PeerInfo {
+    /// node_id пира (0 — рукопожатие ещё не началось)
+    pub peer_id: u64,
+    /// адрес пира на другом конце соединения
+    pub addr: String,
+    /// true — соединение исходящее (мы позвонили)
+    pub outgoing: bool,
+    /// стадия автомата сессии (1..4, 4 = online)
+    pub status: u8,
+}
+
+/// Список активных соединений узла.
+pub fn connected_peers() -> Vec<PeerInfo> {
+    registry()
+        .lock()
+        .unwrap()
+        .sessions
+        .values()
+        .map(|s| PeerInfo {
+            peer_id: s.peer_id.load(Ordering::Relaxed),
+            addr: s.remote.to_string(),
+            outgoing: s.outgoing,
+            status: s.status.get(),
+        })
+        .collect()
+}
+
 static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
 
 impl Session {
-    fn new(node_id: u64, outgoing: bool, listen_port: u16, stream: TcpStream) -> io::Result<Self> {
+    fn new(
+        node_id: u64,
+        outgoing: bool,
+        remote: SocketAddr,
+        listen_port: u16,
+        stream: TcpStream,
+    ) -> io::Result<Self> {
         Ok(Self {
             node_id,
             session_id: NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed),
             outgoing,
+            remote,
             listen_port,
             peer_id: AtomicU64::new(0),
             status: Status::new(),
@@ -241,7 +279,15 @@ impl Session {
     fn send(&self, packet: &Packet) -> io::Result<()> {
         let n = self.seq.fetch_add(1, Ordering::Relaxed);
         let mut guard = self.writer.lock().unwrap();
-        write_frame(&mut guard, &Frame::new(self.node_id, n, packet.encode()))
+        write_frame(&mut guard, &Frame::new(self.node_id, n, packet.encode()))?;
+        events::trace(PacketTrace {
+            direction: PacketDirection::Out,
+            addr: self.remote.to_string(),
+            kind: packet.kind.name(),
+            seq: n,
+            len: packet.data.len(),
+        });
+        Ok(())
     }
 
     /// Принудительно закрывает сокет (остановка узла, вытеснение дубля).
@@ -323,6 +369,7 @@ fn run_session(
     let session = Arc::new(Session::new(
         node_id,
         outgoing,
+        remote,
         listen_port,
         stream.try_clone()?,
     )?);
@@ -371,6 +418,13 @@ fn session_reader(
         }
 
         let packet = Packet::decode(&frame.payload)?;
+        events::trace(PacketTrace {
+            direction: PacketDirection::In,
+            addr: remote.to_string(),
+            kind: packet.kind.name(),
+            seq: frame.seq,
+            len: packet.data.len(),
+        });
         match packet.kind {
             PacketKind::PreHandShake => {
                 // пир сообщил свой listen-порт: если он у нас Dead —
@@ -538,8 +592,9 @@ mod tests {
 
     fn session(node_id: u64, outgoing: bool) -> (Arc<Session>, TcpStream) {
         let (client, peer_end) = tcp_pair();
+        let remote = peer_end.peer_addr().unwrap();
         (
-            Arc::new(Session::new(node_id, outgoing, 0, client).unwrap()),
+            Arc::new(Session::new(node_id, outgoing, remote, 0, client).unwrap()),
             peer_end,
         )
     }

@@ -94,6 +94,11 @@ impl Node {
         crate::network::send_message_to(to, &text) as u32
     }
 
+    /// Список активных соединений узла.
+    pub fn connected_peers(&self) -> Vec<crate::network::PeerInfo> {
+        crate::network::connected_peers()
+    }
+
     /// Поднимает потоки узла. Глобальное состояние (chain_id, таблица
     /// пиров) инициализируется при первом запуске в процессе; повторный
     /// start после stop поднимает потоки заново на том же состоянии

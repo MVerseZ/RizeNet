@@ -118,6 +118,22 @@ pub enum PacketKind {
     Message = 0x08,
 }
 
+impl PacketKind {
+    /// Человекочитаемое имя для логов и трассировки.
+    pub fn name(self) -> &'static str {
+        match self {
+            PacketKind::PreHandShake => "prehandshake",
+            PacketKind::Handshake => "handshake",
+            PacketKind::Sync => "sync",
+            PacketKind::Ping => "ping",
+            PacketKind::Pong => "pong",
+            PacketKind::GetPeers => "get_peers",
+            PacketKind::Peers => "peers",
+            PacketKind::Message => "message",
+        }
+    }
+}
+
 impl Packet {
     pub fn new(kind: PacketKind, data: impl Into<Vec<u8>>) -> Self {
         Self {

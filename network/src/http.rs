@@ -175,6 +175,26 @@ fn rpc_dispatch(body: &[u8]) -> String {
                 _ => rpc_error(id, -32602, "Invalid params: нужны to (u64) и text (string)"),
             }
         }
+        Some(method) if method == "getPeers" => {
+            // список активных соединений узла
+            let peers: Vec<Value> = crate::network::connected_peers()
+                .iter()
+                .map(|p| {
+                    json!({
+                        "peer_id": if p.peer_id == 0 { Value::Null } else { json!(p.peer_id) },
+                        "addr": p.addr,
+                        "outgoing": p.outgoing,
+                        "status": p.status,
+                    })
+                })
+                .collect();
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {"count": peers.len(), "peers": peers},
+            })
+            .to_string()
+        }
         Some(method) => {
             let result = json!({
                 "status": "ok",
@@ -306,5 +326,22 @@ mod tests {
         let body = br#"{"jsonrpc":"2.0","id":6,"method":"sendMessage","params":{"text":"hi"}}"#;
         let resp: Value = serde_json::from_str(&rpc_dispatch(body)).unwrap();
         assert_eq!(resp["error"]["code"], -32602);
+    }
+
+    #[test]
+    fn get_peers_returns_peer_list() {
+        let body = br#"{"jsonrpc":"2.0","id":7,"method":"getPeers"}"#;
+        let resp: Value = serde_json::from_str(&rpc_dispatch(body)).unwrap();
+
+        assert_eq!(resp["id"], 7);
+        let peers = resp["result"]["peers"].as_array().unwrap();
+        assert_eq!(resp["result"]["count"], peers.len());
+        // сессии из параллельных тестов могут быть в реестре — важна структура
+        for peer in peers {
+            assert!(peer.get("peer_id").is_some());
+            assert!(peer["addr"].is_string());
+            assert!(peer["outgoing"].is_boolean());
+            assert!(peer["status"].is_u64());
+        }
     }
 }

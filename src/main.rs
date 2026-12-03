@@ -34,22 +34,37 @@ fn parse_port(flag: &str, default: u16) -> u16 {
 }
 
 /// Seed-пиры из флага `-peers=ip:port,ip:port`; без флага — DEFAULT_PEERS.
+/// Пустое значение (`-peers ""`) — без seed-пиров.
 fn parse_peers() -> Vec<String> {
-    flag_value("-peers")
-        .map(|raw| raw.split(',').map(|s| s.trim().to_string()).collect())
-        .unwrap_or_else(|| DEFAULT_PEERS.iter().map(|s| s.to_string()).collect())
+    match flag_value("-peers") {
+        Some(raw) if raw.trim().is_empty() => Vec::new(),
+        Some(raw) => raw.split(',').map(|s| s.trim().to_string()).collect(),
+        None => DEFAULT_PEERS.iter().map(|s| s.to_string()).collect(),
+    }
 }
 
 fn main() -> io::Result<()> {
+    // адрес, на котором слушают оба listener'а (в контейнере — 0.0.0.0)
+    let bind = flag_value("-bind").unwrap_or_else(|| "127.0.0.1".to_string());
     let config = NodeConfig {
         chain_id: CHAIN_ID,
-        listen_addr: format!("127.0.0.1:{}", parse_port("-p", 9091)),
-        http_addr: format!("127.0.0.1:{}", parse_port("-http", DEFAULT_HTTP_PORT)),
+        listen_addr: format!("{bind}:{}", parse_port("-p", 9091)),
+        http_addr: format!("{bind}:{}", parse_port("-http", DEFAULT_HTTP_PORT)),
         seeds: parse_peers(),
     };
 
     let node = Node::new(config);
     node.set_listener(Box::new(|event| println!("[event] {event:?}")));
+    network::set_packet_tracer(Some(std::sync::Arc::new(|t: network::PacketTrace| {
+        let arrow = match t.direction {
+            network::PacketDirection::Out => "->",
+            network::PacketDirection::In => "<-",
+        };
+        println!(
+            "[{arrow}] {} {} #{} ({} байт)",
+            t.addr, t.kind, t.seq, t.len
+        );
+    })));
     node.start()?;
     println!("[*] node {:016x} started", node.node_id());
 

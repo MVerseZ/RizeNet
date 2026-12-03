@@ -1,0 +1,79 @@
+# Mesh из 5 узлов rizeNet.
+# Каждый узел слушает P2P на 9091 и HTTP JSON-RPC на 8081 внутри сети;
+# наружу проброшены разные порты: P2P 9091-9095, RPC 8081-8085.
+# Узлы знают адреса друг друга (статические IP) — сеть сходится в полный mesh.
+#
+# Запуск:   docker compose up --build
+# Проверка: curl -s -X POST http://127.0.0.1:8081/ \
+#   -d '{"jsonrpc":"2.0","id":1,"method":"status"}'
+
+x-node: &node
+  build: .
+
+services:
+  node1:
+    <<: *node
+    container_name: rizenet-node1
+    command: ["-bind", "0.0.0.0", "-p", "9091", "-http", "8081",
+              "-peers", "172.30.0.12:9091,172.30.0.13:9091,172.30.0.14:9091,172.30.0.15:9091"]
+    ports:
+      - "9091:9091"
+      - "8081:8081"
+    networks:
+      mesh:
+        ipv4_address: 172.30.0.11
+
+  node2:
+    <<: *node
+    container_name: rizenet-node2
+    command: ["-bind", "0.0.0.0", "-p", "9091", "-http", "8081",
+              "-peers", "172.30.0.11:9091,172.30.0.13:9091,172.30.0.14:9091,172.30.0.15:9091"]
+    ports:
+      - "9092:9091"
+      - "8082:8081"
+    networks:
+      mesh:
+        ipv4_address: 172.30.0.12
+
+  node3:
+    <<: *node
+    container_name: rizenet-node3
+    command: ["-bind", "0.0.0.0", "-p", "9091", "-http", "8081",
+              "-peers", "172.30.0.11:9091,172.30.0.12:9091,172.30.0.14:9091,172.30.0.15:9091"]
+    ports:
+      - "9093:9091"
+      - "8083:8081"
+    networks:
+      mesh:
+        ipv4_address: 172.30.0.13
+
+  node4:
+    <<: *node
+    container_name: rizenet-node4
+    command: ["-bind", "0.0.0.0", "-p", "9091", "-http", "8081",
+              "-peers", "172.30.0.11:9091,172.30.0.12:9091,172.30.0.13:9091,172.30.0.15:9091"]
+    ports:
+      - "9094:9091"
+      - "8084:8081"
+    networks:
+      mesh:
+        ipv4_address: 172.30.0.14
+
+  node5:
+    <<: *node
+    container_name: rizenet-node5
+    command: ["-bind", "0.0.0.0", "-p", "9091", "-http", "8081",
+              "-peers", "172.30.0.11:9091,172.30.0.12:9091,172.30.0.13:9091,172.30.0.14:9091"]
+    ports:
+      - "9095:9091"
+      - "8085:8081"
+    networks:
+      mesh:
+        ipv4_address: 172.30.0.15
+
+networks:
+  mesh:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.30.0.0/24
