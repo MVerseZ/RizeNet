@@ -10,6 +10,11 @@ use std::time::Duration;
 
 use network::NodeEvent;
 
+/** Идентичность для сервернои стороны теста. */
+fn test_identity() -> std::sync::Arc<rize_security::Identity> {
+    std::sync::Arc::new(rize_security::Identity::generate())
+}
+
 const SERVER_ID: u64 = 0x5E57E2;
 const CLIENT_A: u64 = 0xAAA1;
 const CLIENT_B: u64 = 0xBBB2;
@@ -95,7 +100,7 @@ fn direct_messages_over_mesh() {
     let addr = probe.local_addr().unwrap();
     drop(probe);
     let stop = Arc::new(AtomicBool::new(false));
-    std::thread::spawn(move || network::start_listener(addr, SERVER_ID, stop));
+    std::thread::spawn(move || network::start_listener(addr, SERVER_ID, test_identity(), stop));
     std::thread::sleep(Duration::from_millis(200));
 
     let mut a = connect_online(addr, CLIENT_A);

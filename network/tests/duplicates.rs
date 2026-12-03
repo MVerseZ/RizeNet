@@ -7,6 +7,11 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
+/** Идентичность для сервернои стороны теста. */
+fn test_identity() -> std::sync::Arc<rize_security::Identity> {
+    std::sync::Arc::new(rize_security::Identity::generate())
+}
+
 /// Узел меньше мока: его исходящее соединение должно выжить.
 const NODE_ID: u64 = 1;
 const MOCK_ID: u64 = 2;
@@ -51,8 +56,10 @@ fn simultaneous_dial_keeps_single_connection() {
     rize_core::peers::init_peers(node_addr, &[mock_addr]);
     let stop = Arc::new(AtomicBool::new(false));
     let listener_stop = Arc::clone(&stop);
-    std::thread::spawn(move || network::start_listener(node_addr, NODE_ID, listener_stop));
-    std::thread::spawn(move || network::gossip_loop(node_addr, NODE_ID, stop));
+    std::thread::spawn(move || {
+        network::start_listener(node_addr, NODE_ID, test_identity(), listener_stop)
+    });
+    std::thread::spawn(move || network::gossip_loop(node_addr, NODE_ID, test_identity(), stop));
 
     // соединение 1: узел позвонил моку; мок отвечает prehandshake,
     // чтобы сессия узла закрепилась за MOCK_ID

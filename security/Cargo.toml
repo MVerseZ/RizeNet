@@ -1,0 +1,8 @@
+[package]
+name = "rize-security"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+qux-pqc = "1.0.0"
+sha2 = "0.10"

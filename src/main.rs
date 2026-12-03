@@ -51,9 +51,20 @@ fn main() -> io::Result<()> {
         listen_addr: format!("{bind}:{}", parse_port("-p", 9091)),
         http_addr: format!("{bind}:{}", parse_port("-http", DEFAULT_HTTP_PORT)),
         seeds: parse_peers(),
+        // -secure: принимать только шифрованные сессии
+        require_encryption: std::env::args().any(|a| a == "-secure"),
     };
 
-    let node = Node::new(config);
+    // постоянная идентичность из файла ключа (-key, по умолчанию node.key);
+    // если ключ недоступен — эфемерная
+    let key_path = flag_value("-key").unwrap_or_else(|| "node.key".to_string());
+    let node = match Node::from_key_file(config.clone(), key_path.clone()) {
+        Ok(node) => node,
+        Err(e) => {
+            eprintln!("[!] {e}; идентичность будет эфемерной");
+            Node::new(config)
+        }
+    };
     node.set_listener(Box::new(|event| println!("[event] {event:?}")));
     network::set_packet_tracer(Some(std::sync::Arc::new(|t: network::PacketTrace| {
         let arrow = match t.direction {

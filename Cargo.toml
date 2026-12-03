@@ -5,7 +5,8 @@ edition = "2024"
 
 [dependencies]
 rize-core = { path = "core" }
+rize-security = { path = "security" }
 network = { path = "network" }
 
 [workspace]
-members = ["core", "network"]
+members = ["core", "network", "security"]

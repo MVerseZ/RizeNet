@@ -769,6 +769,8 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_network_checksum_method_node_stop(
     ): Int
+    external fun uniffi_network_checksum_constructor_node_from_key_file(
+    ): Int
     external fun uniffi_network_checksum_constructor_node_new(
     ): Int
     external fun uniffi_network_checksum_method_nodeeventlistener_on_event(
@@ -799,6 +801,8 @@ internal object UniffiLib {
     ): Long
     external fun uniffi_network_fn_free_node(`handle`: Long,uniffi_out_err: Pointer, 
     ): Unit
+    external fun uniffi_network_fn_constructor_node_from_key_file(`config`: RustBuffer.ByValue,`keyPath`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): Long
     external fun uniffi_network_fn_constructor_node_new(`config`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Long
     external fun uniffi_network_fn_method_node_connected_peers(`ptr`: Long,uniffi_out_err: Pointer, 
@@ -957,7 +961,10 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_network_checksum_method_node_stop() and 0xFFFF) != 46668) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_network_checksum_constructor_node_new() and 0xFFFF) != 12551) {
+    if ((lib.uniffi_network_checksum_constructor_node_from_key_file() and 0xFFFF) != 29355) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_network_checksum_constructor_node_new() and 0xFFFF) != 60113) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_network_checksum_method_nodeeventlistener_on_event() and 0xFFFF) != 18691) {
@@ -1475,6 +1482,9 @@ open class Node: Disposable, AutoCloseable, NodeInterface
         this.handle = 0
         this.cleanable = null
     }
+    /**
+     * Узел с эфемерной идентичностью (новые ключи на каждый запуск).
+     */
     constructor(`config`: NodeConfig) :
         this(UniffiWithHandle, 
     uniffiRustCall() { _status ->
@@ -1688,11 +1698,27 @@ open class Node: Disposable, AutoCloseable, NodeInterface
 
 
     
-    
+    companion object {
+        
     /**
-     * @suppress
+     * Узел с постоянной идентичностью из файла ключа: node_id
+     * переживает перезапуск, KEM-ключи в handshake подписываются им.
      */
-    companion object
+    @Throws(NodeException::class) fun `fromKeyFile`(`config`: NodeConfig, `keyPath`: kotlin.String): Node {
+            return FfiConverterTypeNode.lift(
+    uniffiRustCallWithError(NodeException) { _status ->
+    UniffiLib.uniffi_network_fn_constructor_node_from_key_file(
+    
+        
+        FfiConverterTypeNodeConfig.lower(`config`),
+        FfiConverterString.lower(`keyPath`),_status)
+}
+    )
+    }
+    
+
+        
+    }
     
 }
 
@@ -1745,6 +1771,12 @@ data class NodeConfig (
      * начальные пиры для gossip
      */
     var `seeds`: List<kotlin.String>
+    , 
+    /**
+     * политика «только шифрованные сессии»: пиры без KEM-ключа
+     * в handshake отклоняются (защита от downgrade-атаки)
+     */
+    var `requireEncryption`: kotlin.Boolean
     
 ){
     
@@ -1765,6 +1797,7 @@ public object FfiConverterTypeNodeConfig: FfiConverterRustBuffer<NodeConfig> {
             FfiConverterString.read(buf),
             FfiConverterString.read(buf),
             FfiConverterSequenceString.read(buf),
+            FfiConverterBoolean.read(buf),
         )
     }
 
@@ -1772,7 +1805,8 @@ public object FfiConverterTypeNodeConfig: FfiConverterRustBuffer<NodeConfig> {
             FfiConverterUInt.allocationSize(value.`chainId`) +
             FfiConverterString.allocationSize(value.`listenAddr`) +
             FfiConverterString.allocationSize(value.`httpAddr`) +
-            FfiConverterSequenceString.allocationSize(value.`seeds`)
+            FfiConverterSequenceString.allocationSize(value.`seeds`) +
+            FfiConverterBoolean.allocationSize(value.`requireEncryption`)
     )
 
     override fun write(value: NodeConfig, buf: ByteBuffer) {
@@ -1780,6 +1814,7 @@ public object FfiConverterTypeNodeConfig: FfiConverterRustBuffer<NodeConfig> {
             FfiConverterString.write(value.`listenAddr`, buf)
             FfiConverterString.write(value.`httpAddr`, buf)
             FfiConverterSequenceString.write(value.`seeds`, buf)
+            FfiConverterBoolean.write(value.`requireEncryption`, buf)
     }
 }
 
@@ -1875,6 +1910,17 @@ sealed class NodeException: kotlin.Exception() {
             get() = "v1=${ v1 }"
     }
     
+    /**
+     * не удалось загрузить/создать файл ключа
+     */
+    class KeyFile(
+        
+        val v1: kotlin.String
+        ) : NodeException() {
+        override val message
+            get() = "v1=${ v1 }"
+    }
+    
 
     
 
@@ -1898,6 +1944,9 @@ public object FfiConverterTypeNodeError : FfiConverterRustBuffer<NodeException> 
             2 -> NodeException.InvalidConfig(
                 FfiConverterString.read(buf),
                 )
+            3 -> NodeException.KeyFile(
+                FfiConverterString.read(buf),
+                )
             else -> throw RuntimeException("invalid error enum value, something is very wrong!!")
         }
     }
@@ -1913,6 +1962,11 @@ public object FfiConverterTypeNodeError : FfiConverterRustBuffer<NodeException> 
                 4UL
                 + FfiConverterString.allocationSize(value.v1)
             )
+            is NodeException.KeyFile -> (
+                // Add the size for the Int that specifies the variant plus the size needed for all fields
+                4UL
+                + FfiConverterString.allocationSize(value.v1)
+            )
         }
     }
 
@@ -1924,6 +1978,11 @@ public object FfiConverterTypeNodeError : FfiConverterRustBuffer<NodeException> 
             }
             is NodeException.InvalidConfig -> {
                 buf.putInt(2)
+                FfiConverterString.write(value.v1, buf)
+                Unit
+            }
+            is NodeException.KeyFile -> {
+                buf.putInt(3)
                 FfiConverterString.write(value.v1, buf)
                 Unit
             }

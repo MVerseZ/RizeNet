@@ -12,5 +12,7 @@ pub use events::{
     set_packet_tracer,
 };
 pub use http::start_http_listener;
-pub use network::{PeerInfo, connected_peers, gossip_loop, send_message_to, start_listener};
+pub use network::{
+    PeerInfo, connected_peers, gossip_loop, send_message_to, set_require_encryption, start_listener,
+};
 pub use node::{Node, NodeConfig, NodeError};

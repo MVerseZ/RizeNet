@@ -1,0 +1,283 @@
+//! Криптографическая идентичность узла на постквантовой криптографии.
+//!
+//! Узел владеет парой ключей ML-DSA (NIST FIPS 204, библиотека qux-pqc).
+//! Публичный ключ определяет постоянный `node_id` (первые 8 байт sha256
+//! от публичного ключа), приватный ключ подписывает данные. Идентичность
+//! сохраняется в файл и переживает перезапуск узла.
+//!
+//! Модуль [`keys`] — примеры генерации KEM/DSA ключей qux-pqc.
+
+pub mod keys;
+
+use std::fs;
+use std::io;
+use std::path::Path;
+
+use qux_pqc::{SecurityLevel, dsa, kem, symmetric};
+use sha2::{Digest, Sha256};
+
+/// Уровень стойкости ключей узла.
+const LEVEL: SecurityLevel = SecurityLevel::Level5;
+
+/// Пара ключей ML-DSA — идентичность узла.
+pub struct Identity {
+    public_key: Vec<u8>,
+    secret_key: Vec<u8>,
+}
+
+impl Identity {
+    /// Генерирует новую случайную идентичность.
+    pub fn generate() -> Self {
+        let pair = dsa::generate_keypair(LEVEL).expect("генерация ключей ML-DSA");
+        // DsaKeyPair реализует Drop (zeroize), поля двигаются только клоном
+        Self {
+            public_key: pair.public_key.clone(),
+            secret_key: pair.secret_key.clone(),
+        }
+    }
+
+    /// Загружает идентичность из файла. Если файла нет — генерирует
+    /// новую и сохраняет. Формат: [pub_len u32 BE][public][secret].
+    pub fn load_or_generate(path: impl AsRef<Path>) -> io::Result<Self> {
+        let path = path.as_ref();
+        match fs::read(path) {
+            Ok(bytes) => Self::from_bytes(&bytes).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "{}: повреждённый файл ключа ({} байт)",
+                        path.display(),
+                        bytes.len()
+                    ),
+                )
+            }),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                let identity = Self::generate();
+                fs::write(path, identity.to_bytes())?;
+                Ok(identity)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Идентичность из байтов файла.
+    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        let (len_bytes, rest) = bytes.split_first_chunk::<4>()?;
+        let pub_len = u32::from_be_bytes(*len_bytes) as usize;
+        if rest.len() != pub_len + dsa::secret_key_size(LEVEL) {
+            return None;
+        }
+        Some(Self {
+            public_key: rest[..pub_len].to_vec(),
+            secret_key: rest[pub_len..].to_vec(),
+        })
+    }
+
+    /// Байтовое представление для сохранения в файл.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(4 + self.public_key.len() + self.secret_key.len());
+        buf.extend_from_slice(&(self.public_key.len() as u32).to_be_bytes());
+        buf.extend_from_slice(&self.public_key);
+        buf.extend_from_slice(&self.secret_key);
+        buf
+    }
+
+    /// Постоянный node_id узла: первые 8 байт sha256 от публичного ключа.
+    pub fn node_id(&self) -> u64 {
+        node_id_of(&self.public_key)
+    }
+
+    /// Публичный ключ (для проверки подписей другими узлами).
+    pub fn public_key(&self) -> &[u8] {
+        &self.public_key
+    }
+
+    /// Подписывает данные приватным ключом (ML-DSA).
+    pub fn sign(&self, data: &[u8]) -> Vec<u8> {
+        dsa::sign(data, &self.secret_key).expect("подпись ML-DSA")
+    }
+
+    /// Проверяет подпись по публичному ключу.
+    pub fn verify(public_key: &[u8], data: &[u8], signature: &[u8]) -> bool {
+        dsa::verify(data, signature, public_key).unwrap_or(false)
+    }
+}
+
+/// node_id, выведенный из публичного ключа ML-DSA (любого узла).
+/// Позволяет проверить, что пир предъявил ключ, соответствующий его id.
+pub fn node_id_of(public_key: &[u8]) -> u64 {
+    let hash = Sha256::digest(public_key);
+    u64::from_be_bytes(hash[..8].try_into().unwrap())
+}
+
+/// Пара ключей ML-KEM для одной сессии (генерируется на каждое соединение).
+pub struct KemKeyPair {
+    pub public: Vec<u8>,
+    pub secret: Vec<u8>,
+}
+
+/// Генерирует сессионную пару ML-KEM.
+pub fn kem_generate() -> KemKeyPair {
+    let pair = kem::generate_keypair(LEVEL).expect("генерация ключей ML-KEM");
+    // KemKeyPair реализует Drop (zeroize), поля двигаются только клоном
+    KemKeyPair {
+        public: pair.public_key.clone(),
+        secret: pair.secret_key.clone(),
+    }
+}
+
+/// Инкапсуляция: общий секрет под публичный ключ пира.
+/// Возвращает (капсула, общий секрет).
+pub fn kem_encapsulate(peer_public: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
+    kem::encapsulate(peer_public).ok()
+}
+
+/// Декапсуляция: восстановление общего секрета своим приватным ключом.
+pub fn kem_decapsulate(capsule: &[u8], secret: &[u8]) -> Option<Vec<u8>> {
+    kem::decapsulate(capsule, secret).ok()
+}
+
+/// Симметричный шифр сессии (AES-256-GCM, ключ через HKDF из KEM-секрета).
+/// Формат на проводе: [nonce 12 байт][ciphertext+tag].
+pub struct SessionCipher {
+    key: [u8; symmetric::KEY_SIZE],
+}
+
+impl SessionCipher {
+    pub fn from_shared_secret(secret: &[u8]) -> Self {
+        Self {
+            key: symmetric::derive_key(secret, Some("rizenet-session-v1")),
+        }
+    }
+
+    pub fn encrypt(&self, plaintext: &[u8]) -> Vec<u8> {
+        let data = symmetric::encrypt(plaintext, &self.key).expect("AES-256-GCM encrypt");
+        let mut out = Vec::with_capacity(symmetric::NONCE_SIZE + data.ciphertext.len());
+        out.extend_from_slice(&data.nonce);
+        out.extend_from_slice(&data.ciphertext);
+        out
+    }
+
+    pub fn decrypt(&self, wire: &[u8]) -> Option<Vec<u8>> {
+        if wire.len() < symmetric::NONCE_SIZE {
+            return None;
+        }
+        let data = symmetric::EncryptedData {
+            nonce: wire[..symmetric::NONCE_SIZE].to_vec(),
+            ciphertext: wire[symmetric::NONCE_SIZE..].to_vec(),
+        };
+        symmetric::decrypt(&data, &self.key).ok()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_path(name: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("rize-security-test-{}-{name}", std::process::id()))
+    }
+
+    #[test]
+    fn sign_and_verify_roundtrip() {
+        let id = Identity::generate();
+        let signature = id.sign(b"hello mesh");
+        assert!(Identity::verify(id.public_key(), b"hello mesh", &signature));
+    }
+
+    #[test]
+    fn verify_rejects_tampered_data() {
+        let id = Identity::generate();
+        let signature = id.sign(b"original");
+        assert!(!Identity::verify(id.public_key(), b"tampered", &signature));
+        // и чужим ключом
+        let other = Identity::generate();
+        assert!(!Identity::verify(
+            other.public_key(),
+            b"original",
+            &signature
+        ));
+    }
+
+    #[test]
+    fn node_id_is_stable_for_same_key() {
+        let id = Identity::generate();
+        let restored = Identity::from_bytes(&id.to_bytes()).unwrap();
+        assert_eq!(id.node_id(), restored.node_id());
+        assert_eq!(id.public_key(), restored.public_key());
+        // разные ключи — разные id
+        assert_ne!(id.node_id(), Identity::generate().node_id());
+    }
+
+    #[test]
+    fn load_or_generate_persists_identity() {
+        let path = temp_path("persist.key");
+        let _ = fs::remove_file(&path);
+
+        let first = Identity::load_or_generate(&path).unwrap();
+        let second = Identity::load_or_generate(&path).unwrap();
+        assert_eq!(first.node_id(), second.node_id());
+        assert_eq!(first.public_key(), second.public_key());
+
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn load_rejects_corrupted_file() {
+        let path = temp_path("bad.key");
+        fs::write(&path, b"short").unwrap();
+        assert!(Identity::load_or_generate(&path).is_err());
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn from_bytes_rejects_wrong_length() {
+        assert!(Identity::from_bytes(&[1, 2, 3]).is_none());
+    }
+
+    #[test]
+    fn keys_module_generates_pqc_keypairs() {
+        // пример из keys.rs: KEM + DSA на qux-pqc
+        keys::generate_keys();
+    }
+
+    #[test]
+    fn kem_shared_secret_roundtrip() {
+        let pair = kem_generate();
+        let (capsule, secret) = kem_encapsulate(&pair.public).unwrap();
+        let recovered = kem_decapsulate(&capsule, &pair.secret).unwrap();
+        assert_eq!(secret, recovered);
+    }
+
+    #[test]
+    fn session_cipher_roundtrip() {
+        let pair = kem_generate();
+        let (capsule, secret_tx) = kem_encapsulate(&pair.public).unwrap();
+        let secret_rx = kem_decapsulate(&capsule, &pair.secret).unwrap();
+
+        let tx = SessionCipher::from_shared_secret(&secret_tx);
+        let rx = SessionCipher::from_shared_secret(&secret_rx);
+
+        let wire = tx.encrypt(b"secret message");
+        assert_eq!(rx.decrypt(&wire).unwrap(), b"secret message");
+        // на проводе нет открытого текста
+        assert!(!wire.windows(6).any(|w| w == b"secret"));
+    }
+
+    #[test]
+    fn session_cipher_rejects_wrong_key_and_tampering() {
+        let a = SessionCipher::from_shared_secret(b"secret-a");
+        let b = SessionCipher::from_shared_secret(b"secret-b");
+
+        let wire = a.encrypt(b"data");
+        // чужой ключ
+        assert!(b.decrypt(&wire).is_none());
+        // подмена байта (GCM-тег не сойдётся)
+        let mut tampered = wire.clone();
+        let last = tampered.len() - 1;
+        tampered[last] ^= 1;
+        assert!(a.decrypt(&tampered).is_none());
+        // обрезанные данные
+        assert!(a.decrypt(&wire[..5]).is_none());
+    }
+}

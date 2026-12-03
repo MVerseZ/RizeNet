@@ -98,6 +98,23 @@ pub struct Packet {
     pub data: Vec<u8>,
 }
 
+/// Аутентификация handshake: полная (с DSA-ключом) или короткая
+/// (ключ пира берётся из кэша по его node_id).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HandshakeAuth<'a> {
+    /// [dsa_pub][kem_pub][signature]
+    Full {
+        dsa_pub: &'a [u8],
+        kem_pub: &'a [u8],
+        signature: &'a [u8],
+    },
+    /// [kem_pub][signature] — DSA-ключ из кэша
+    Cached {
+        kem_pub: &'a [u8],
+        signature: &'a [u8],
+    },
+}
+
 /// Тип пакета.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -114,8 +131,11 @@ pub enum PacketKind {
     GetPeers = 0x06,
     /// список пиров: [count u8] + count * ([ip: 4 байта][port: u16 BE])
     Peers = 0x07,
-    /// текстовое сообщение: [id: u128 BE][to: u64 BE][text utf8]
+    /// Текстовое сообщение: [id: u128 BE][to: u64 BE][text utf8]
     Message = 0x08,
+    /// Просьба прислать полный handshake (с DSA-ключом): у нас нет
+    /// ключа пира в кэше для проверки короткого handshake
+    NeedFullHandshake = 0x09,
 }
 
 impl PacketKind {
@@ -130,6 +150,7 @@ impl PacketKind {
             PacketKind::GetPeers => "get_peers",
             PacketKind::Peers => "peers",
             PacketKind::Message => "message",
+            PacketKind::NeedFullHandshake => "need_full_handshake",
         }
     }
 }
@@ -168,8 +189,89 @@ impl Packet {
         Self::new(PacketKind::Handshake, st.to_vec())
     }
 
+    /// Полный подписанный handshake:
+    /// [chain_id u32][0x01][dsa_len u16 BE][dsa_pub][kem_len u16 BE][kem_pub][signature].
+    /// Подпись ML-DSA (ключом идентичности узла) покрывает kem_pub —
+    /// MITM не может подменить KEM-ключ без чужого приватного ключа.
+    pub fn handshake_full(st: State, dsa_pub: &[u8], kem_pub: &[u8], signature: &[u8]) -> Self {
+        let mut data = st.to_vec();
+        data.push(0x01);
+        data.extend_from_slice(&(dsa_pub.len() as u16).to_be_bytes());
+        data.extend_from_slice(dsa_pub);
+        data.extend_from_slice(&(kem_pub.len() as u16).to_be_bytes());
+        data.extend_from_slice(kem_pub);
+        data.extend_from_slice(signature);
+        Self::new(PacketKind::Handshake, data)
+    }
+
+    /// Короткий handshake для пира, у которого наш DSA-ключ уже в кэше:
+    /// [chain_id u32][0x02][kem_len u16 BE][kem_pub][signature].
+    /// Экономит ~2,6 КБ на рукопожатие.
+    pub fn handshake_cached(st: State, kem_pub: &[u8], signature: &[u8]) -> Self {
+        let mut data = st.to_vec();
+        data.push(0x02);
+        data.extend_from_slice(&(kem_pub.len() as u16).to_be_bytes());
+        data.extend_from_slice(kem_pub);
+        data.extend_from_slice(signature);
+        Self::new(PacketKind::Handshake, data)
+    }
+
+    /// Разбор подписанного handshake. None — handshake без
+    /// аутентификации (только chain_id) или битая раскладка.
+    pub fn handshake_auth(&self) -> Option<HandshakeAuth<'_>> {
+        if self.kind != PacketKind::Handshake {
+            return None;
+        }
+        let (&mode, rest) = self.data.get(4..)?.split_first()?;
+        match mode {
+            0x01 => {
+                let (dsa_len_bytes, rest) = rest.split_first_chunk::<2>()?;
+                let dsa_len = u16::from_be_bytes(*dsa_len_bytes) as usize;
+                let (dsa_pub, rest) = rest.split_at_checked(dsa_len)?;
+                let (kem_len_bytes, rest) = rest.split_first_chunk::<2>()?;
+                let kem_len = u16::from_be_bytes(*kem_len_bytes) as usize;
+                let (kem_pub, signature) = rest.split_at_checked(kem_len)?;
+                if signature.is_empty() {
+                    return None;
+                }
+                Some(HandshakeAuth::Full {
+                    dsa_pub,
+                    kem_pub,
+                    signature,
+                })
+            }
+            0x02 => {
+                let (kem_len_bytes, rest) = rest.split_first_chunk::<2>()?;
+                let kem_len = u16::from_be_bytes(*kem_len_bytes) as usize;
+                let (kem_pub, signature) = rest.split_at_checked(kem_len)?;
+                if signature.is_empty() {
+                    return None;
+                }
+                Some(HandshakeAuth::Cached { kem_pub, signature })
+            }
+            _ => None,
+        }
+    }
+
     pub fn sync(st: State) -> Self {
         Self::new(PacketKind::Sync, st.to_vec())
+    }
+
+    /// Sync с KEM-капсулой: [chain_id u32][capsule] — общий секрет,
+    /// зашифрованный публичным ключом пира.
+    pub fn sync_capsule(st: State, capsule: &[u8]) -> Self {
+        let mut data = st.to_vec();
+        data.extend_from_slice(capsule);
+        Self::new(PacketKind::Sync, data)
+    }
+
+    /// KEM-капсула из пакета Sync; None — пир без шифрования.
+    pub fn kem_capsule(&self) -> Option<&[u8]> {
+        if self.kind == PacketKind::Sync && self.data.len() > 4 {
+            Some(&self.data[4..])
+        } else {
+            None
+        }
     }
 
     pub fn ping(nonce: u64) -> Self {
@@ -285,7 +387,8 @@ impl Packet {
         Ok((id, to, text))
     }
 
-    /// chain_id из пакета Handshake.
+    /// chain_id из пакета Handshake (первые 4 байта; дальше может идти
+    /// KEM-ключ — см. kem_public_key).
     pub fn chain_id(&self) -> io::Result<u32> {
         if self.kind != PacketKind::Handshake {
             return Err(io::Error::new(
@@ -293,16 +396,16 @@ impl Packet {
                 "chain_id вызван не для пакета Handshake",
             ));
         }
-        let bytes: [u8; 4] = self.data.as_slice().try_into().map_err(|_| {
-            io::Error::new(
+        if self.data.len() < 4 {
+            return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!(
-                    "Handshake: ожидается 4 байта chain_id, получено {}",
+                    "Handshake: ожидается минимум 4 байта chain_id, получено {}",
                     self.data.len()
                 ),
-            )
-        })?;
-        Ok(u32::from_be_bytes(bytes))
+            ));
+        }
+        Ok(u32::from_be_bytes(self.data[..4].try_into().unwrap()))
     }
 
     pub fn encode(&self) -> Vec<u8> {
@@ -325,6 +428,7 @@ impl Packet {
             0x06 => PacketKind::GetPeers,
             0x07 => PacketKind::Peers,
             0x08 => PacketKind::Message,
+            0x09 => PacketKind::NeedFullHandshake,
             other => {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -354,6 +458,7 @@ mod tests {
             PacketKind::GetPeers,
             PacketKind::Peers,
             PacketKind::Message,
+            PacketKind::NeedFullHandshake,
         ] {
             let packet = Packet::new(kind, vec![1, 2, 3]);
             let decoded = Packet::decode(&packet.encode()).unwrap();
@@ -416,6 +521,65 @@ mod tests {
                 .chain_id()
                 .is_err()
         );
+        // подписанный handshake: chain_id читается из первых 4 байт
+        let packet = Packet::handshake_full(State { chain_id: 7 }, b"dsa", b"kem", b"sig");
+        assert_eq!(packet.chain_id().unwrap(), 7);
+    }
+
+    #[test]
+    fn handshake_auth_roundtrip() {
+        // полный формат
+        let packet =
+            Packet::handshake_full(State { chain_id: 1 }, b"pub-key", b"kem-key", b"signature");
+        match packet.handshake_auth() {
+            Some(HandshakeAuth::Full {
+                dsa_pub,
+                kem_pub,
+                signature,
+            }) => {
+                assert_eq!(dsa_pub, b"pub-key");
+                assert_eq!(kem_pub, b"kem-key");
+                assert_eq!(signature, b"signature");
+            }
+            other => panic!("ожидался Full, получено {other:?}"),
+        }
+
+        // короткий формат
+        let packet = Packet::handshake_cached(State { chain_id: 1 }, b"kem-key", b"sig");
+        match packet.handshake_auth() {
+            Some(HandshakeAuth::Cached { kem_pub, signature }) => {
+                assert_eq!(kem_pub, b"kem-key");
+                assert_eq!(signature, b"sig");
+            }
+            other => panic!("ожидался Cached, получено {other:?}"),
+        }
+
+        // handshake без аутентификации
+        assert!(
+            Packet::handshake(State { chain_id: 1 })
+                .handshake_auth()
+                .is_none()
+        );
+        // битая раскладка: длина dsa больше данных
+        let mut bad = 1u32.to_be_bytes().to_vec();
+        bad.push(0x01);
+        bad.extend_from_slice(&999u16.to_be_bytes());
+        bad.extend_from_slice(b"short");
+        assert!(
+            Packet::new(PacketKind::Handshake, bad)
+                .handshake_auth()
+                .is_none()
+        );
+        // неизвестный режим
+        let mut unknown = 1u32.to_be_bytes().to_vec();
+        unknown.push(0x7F);
+        assert!(
+            Packet::new(PacketKind::Handshake, unknown)
+                .handshake_auth()
+                .is_none()
+        );
+        // не тот kind
+        assert!(Packet::get_peers().handshake_auth().is_none());
     }
 
     #[test]

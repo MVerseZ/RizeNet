@@ -9,6 +9,11 @@ use std::sync::Once;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
+/** Идентичность для сервернои стороны теста. */
+fn test_identity() -> std::sync::Arc<rize_security::Identity> {
+    std::sync::Arc::new(rize_security::Identity::generate())
+}
+
 const SERVER_ID: u64 = 0xAAAA;
 // У каждого теста свой id клиента: реестр сессий глобален на процесс,
 // одинаковый id из параллельных тестов был бы отброшен как дубль.
@@ -39,7 +44,7 @@ fn spawn_listener() -> std::net::SocketAddr {
     drop(probe);
 
     let stop = Arc::new(AtomicBool::new(false));
-    std::thread::spawn(move || network::start_listener(addr, SERVER_ID, stop));
+    std::thread::spawn(move || network::start_listener(addr, SERVER_ID, test_identity(), stop));
     std::thread::sleep(Duration::from_millis(200));
     addr
 }

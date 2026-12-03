@@ -3,14 +3,11 @@
 //! и внешние привязки, генерируемые UniFFI (Kotlin/Swift и т.д.).
 //! Типы фасада FFI-совместимы: адреса — строки вида "127.0.0.1:9091".
 
-use std::collections::hash_map::RandomState;
-use std::hash::{BuildHasher, Hasher};
 use std::io;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Once};
 use std::thread::{self, JoinHandle};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::events::{self, NodeEventListener};
 use crate::network::shutdown_all_sessions;
@@ -27,6 +24,9 @@ pub struct NodeConfig {
     pub http_addr: String,
     /// начальные пиры для gossip
     pub seeds: Vec<String>,
+    /// политика «только шифрованные сессии»: пиры без KEM-ключа
+    /// в handshake отклоняются (защита от downgrade-атаки)
+    pub require_encryption: bool,
 }
 
 /// Ошибка запуска узла.
@@ -36,6 +36,8 @@ pub enum NodeError {
     AlreadyRunning,
     /// некорректный адрес в конфигурации
     InvalidConfig(String),
+    /// не удалось загрузить/создать файл ключа
+    KeyFile(String),
 }
 
 impl std::fmt::Display for NodeError {
@@ -43,6 +45,7 @@ impl std::fmt::Display for NodeError {
         match self {
             NodeError::AlreadyRunning => write!(f, "узел уже запущен"),
             NodeError::InvalidConfig(addr) => write!(f, "некорректный адрес: {addr}"),
+            NodeError::KeyFile(e) => write!(f, "файл ключа: {e}"),
         }
     }
 }
@@ -54,25 +57,40 @@ impl std::error::Error for NodeError {}
 #[derive(uniffi::Object)]
 pub struct Node {
     config: NodeConfig,
-    node_id: u64,
+    identity: Arc<rize_security::Identity>,
     stop: Arc<AtomicBool>,
     threads: Mutex<Vec<JoinHandle<()>>>,
 }
 
 #[uniffi::export]
 impl Node {
+    /// Узел с эфемерной идентичностью (новые ключи на каждый запуск).
     #[uniffi::constructor]
     pub fn new(config: NodeConfig) -> Arc<Self> {
         Arc::new(Self {
             config,
-            node_id: gen_node_id(),
+            identity: Arc::new(rize_security::Identity::generate()),
             stop: Arc::new(AtomicBool::new(false)),
             threads: Mutex::new(Vec::new()),
         })
     }
 
+    /// Узел с постоянной идентичностью из файла ключа: node_id
+    /// переживает перезапуск, KEM-ключи в handshake подписываются им.
+    #[uniffi::constructor]
+    pub fn from_key_file(config: NodeConfig, key_path: String) -> Result<Arc<Self>, NodeError> {
+        let identity = rize_security::Identity::load_or_generate(&key_path)
+            .map_err(|e| NodeError::KeyFile(e.to_string()))?;
+        Ok(Arc::new(Self {
+            config,
+            identity: Arc::new(identity),
+            stop: Arc::new(AtomicBool::new(false)),
+            threads: Mutex::new(Vec::new()),
+        }))
+    }
+
     pub fn node_id(&self) -> u64 {
-        self.node_id
+        self.identity.node_id()
     }
 
     pub fn is_running(&self) -> bool {
@@ -126,18 +144,21 @@ impl Node {
         });
 
         self.stop.store(false, Ordering::Relaxed);
-        let node_id = self.node_id;
+        let node_id = self.identity.node_id();
+        crate::network::set_require_encryption(self.config.require_encryption);
 
         let stop = Arc::clone(&self.stop);
+        let identity = Arc::clone(&self.identity);
         threads.push(thread::spawn(move || {
-            if let Err(e) = start_listener(listen_addr, node_id, stop) {
+            if let Err(e) = start_listener(listen_addr, node_id, identity, stop) {
                 eprintln!("[!] p2p listener: {e}");
             }
         }));
 
         let stop = Arc::clone(&self.stop);
+        let identity = Arc::clone(&self.identity);
         threads.push(thread::spawn(move || {
-            gossip_loop(listen_addr, node_id, stop)
+            gossip_loop(listen_addr, node_id, identity, stop)
         }));
 
         let stop = Arc::clone(&self.stop);
@@ -170,18 +191,6 @@ impl Drop for Node {
 fn parse_addr(raw: &str) -> Result<SocketAddr, NodeError> {
     raw.parse()
         .map_err(|_| NodeError::InvalidConfig(raw.to_string()))
-}
-
-fn gen_node_id() -> u64 {
-    let mut h = RandomState::new().build_hasher();
-    h.write_u64(std::process::id() as u64);
-    h.write_u128(
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos(),
-    );
-    h.finish()
 }
 
 // io::Error нужен только внутренним потребителям (main.rs)

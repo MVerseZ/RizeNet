@@ -8,6 +8,11 @@ use std::sync::atomic::AtomicBool;
 use std::sync::mpsc;
 use std::time::Duration;
 
+/** Идентичность для сервернои стороны теста. */
+fn test_identity() -> std::sync::Arc<rize_security::Identity> {
+    std::sync::Arc::new(rize_security::Identity::generate())
+}
+
 const NODE_ID: u64 = 0xD00D;
 const MOCK_ID: u64 = 0xBEEF;
 
@@ -69,7 +74,12 @@ fn node_discovers_peer_via_peers_packet() {
     });
 
     std::thread::spawn(move || {
-        network::gossip_loop(self_addr, NODE_ID, Arc::new(AtomicBool::new(false)))
+        network::gossip_loop(
+            self_addr,
+            NODE_ID,
+            test_identity(),
+            Arc::new(AtomicBool::new(false)),
+        )
     });
 
     // seed-пир принимает узел и проходит с ним рукопожатие

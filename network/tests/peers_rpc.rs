@@ -6,6 +6,11 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
+/** Идентичность для сервернои стороны теста. */
+fn test_identity() -> std::sync::Arc<rize_security::Identity> {
+    std::sync::Arc::new(rize_security::Identity::generate())
+}
+
 const SERVER_ID: u64 = 0x5E55E7;
 const CLIENT_ID: u64 = 0xC11E7;
 
@@ -70,7 +75,7 @@ fn get_peers_lists_connected_client() {
     let http_addr = free_addr();
     let stop = Arc::new(AtomicBool::new(false));
     let s1 = Arc::clone(&stop);
-    std::thread::spawn(move || network::start_listener(p2p_addr, SERVER_ID, s1));
+    std::thread::spawn(move || network::start_listener(p2p_addr, SERVER_ID, test_identity(), s1));
     std::thread::spawn(move || network::start_http_listener(http_addr, stop));
     std::thread::sleep(Duration::from_millis(200));
 

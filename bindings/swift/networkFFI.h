@@ -269,6 +269,11 @@ uint64_t uniffi_network_fn_clone_node(uint64_t handle, RustCallStatus *_Nonnull 
 void uniffi_network_fn_free_node(uint64_t handle, RustCallStatus *_Nonnull out_status
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_NETWORK_FN_CONSTRUCTOR_NODE_FROM_KEY_FILE
+#define UNIFFI_FFIDEF_UNIFFI_NETWORK_FN_CONSTRUCTOR_NODE_FROM_KEY_FILE
+uint64_t uniffi_network_fn_constructor_node_from_key_file(RustBuffer config, RustBuffer key_path, RustCallStatus *_Nonnull out_status
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_NETWORK_FN_CONSTRUCTOR_NODE_NEW
 #define UNIFFI_FFIDEF_UNIFFI_NETWORK_FN_CONSTRUCTOR_NODE_NEW
 uint64_t uniffi_network_fn_constructor_node_new(RustBuffer config, RustCallStatus *_Nonnull out_status
@@ -613,6 +618,12 @@ uint16_t uniffi_network_checksum_method_node_start(void
 #ifndef UNIFFI_FFIDEF_UNIFFI_NETWORK_CHECKSUM_METHOD_NODE_STOP
 #define UNIFFI_FFIDEF_UNIFFI_NETWORK_CHECKSUM_METHOD_NODE_STOP
 uint16_t uniffi_network_checksum_method_node_stop(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_NETWORK_CHECKSUM_CONSTRUCTOR_NODE_FROM_KEY_FILE
+#define UNIFFI_FFIDEF_UNIFFI_NETWORK_CHECKSUM_CONSTRUCTOR_NODE_FROM_KEY_FILE
+uint16_t uniffi_network_checksum_constructor_node_from_key_file(void
     
 );
 #endif

@@ -1,4 +1,4 @@
-use crate::data::{Frame, Packet, PacketKind};
+use crate::data::{Frame, HandshakeAuth, Packet, PacketKind};
 use crate::events::{self, NodeEvent, PacketDirection, PacketTrace};
 use crate::protocol::{read_frame, write_frame};
 use rize_core::peers::{self, PeerState};
@@ -45,35 +45,43 @@ fn sleep_or_stop(stop: &AtomicBool, total: Duration) {
 /// Цикл до флага stop: подключается ко всем Known-пирам из таблицы,
 /// каждое соединение — в своём потоке. После разрыва пир возвращается
 /// в ротацию и будет переподключён на следующем проходе.
-pub fn gossip_loop(self_addr: SocketAddr, node_id: u64, stop: Arc<AtomicBool>) {
+pub fn gossip_loop(
+    self_addr: SocketAddr,
+    node_id: u64,
+    identity: Arc<rize_security::Identity>,
+    stop: Arc<AtomicBool>,
+) {
     while !stop.load(Ordering::Relaxed) {
         let free_slots = peers::with_peers(|t| MAX_OUTBOUND.saturating_sub(t.outbound_count()));
         if free_slots > 0 {
             let candidates = peers::with_peers(|t| t.candidates());
             for addr in candidates.into_iter().take(free_slots) {
                 peers::with_peers_mut(|t| t.mark(&addr, PeerState::Connecting));
-                thread::spawn(move || match dial(addr, node_id, self_addr.port()) {
-                    // дубль: к пиру уже есть живое соединение (входящее) —
-                    // не передозваниваемся, иначе крутились бы по кругу
-                    Ok(SessionEnd::Duplicate) => {
-                        peers::with_peers_mut(|t| t.mark(&addr, PeerState::Connected));
-                    }
-                    Ok(SessionEnd::Closed) => {
-                        peers::with_peers_mut(|t| t.release(&addr));
-                    }
-                    Err(e) => {
-                        eprintln!("[!] dial {}: {}", addr, e);
-                        // после MAX_DIAL_ATTEMPTS неудач подряд пир
-                        // помечается Dead и больше не дозванивается
-                        if peers::with_peers_mut(|t| t.dial_failed(&addr)) {
-                            eprintln!(
-                                "[!] {} unreachable after {} attempts, giving up",
-                                addr,
-                                peers::MAX_DIAL_ATTEMPTS
-                            );
+                let identity = Arc::clone(&identity);
+                thread::spawn(
+                    move || match dial(addr, node_id, identity, self_addr.port()) {
+                        // дубль: к пиру уже есть живое соединение (входящее) —
+                        // не передозваниваемся, иначе крутились бы по кругу
+                        Ok(SessionEnd::Duplicate) => {
+                            peers::with_peers_mut(|t| t.mark(&addr, PeerState::Connected));
                         }
-                    }
-                });
+                        Ok(SessionEnd::Closed) => {
+                            peers::with_peers_mut(|t| t.release(&addr));
+                        }
+                        Err(e) => {
+                            eprintln!("[!] dial {}: {}", addr, e);
+                            // после MAX_DIAL_ATTEMPTS неудач подряд пир
+                            // помечается Dead и больше не дозванивается
+                            if peers::with_peers_mut(|t| t.dial_failed(&addr)) {
+                                eprintln!(
+                                    "[!] {} unreachable after {} attempts, giving up",
+                                    addr,
+                                    peers::MAX_DIAL_ATTEMPTS
+                                );
+                            }
+                        }
+                    },
+                );
             }
         }
         sleep_or_stop(&stop, GOSSIP_INTERVAL);
@@ -81,14 +89,19 @@ pub fn gossip_loop(self_addr: SocketAddr, node_id: u64, stop: Arc<AtomicBool>) {
 }
 
 /// Исходящее подключение: dial -> сессия, живущая, пока живо соединение.
-fn dial(addr: SocketAddr, node_id: u64, listen_port: u16) -> io::Result<SessionEnd> {
+fn dial(
+    addr: SocketAddr,
+    node_id: u64,
+    identity: Arc<rize_security::Identity>,
+    listen_port: u16,
+) -> io::Result<SessionEnd> {
     let stream = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT)?;
     stream.set_nodelay(true)?;
     stream.set_read_timeout(Some(Duration::from_secs(60)))?;
     stream.set_write_timeout(Some(Duration::from_secs(30)))?;
 
     peers::with_peers_mut(|t| t.mark(&addr, PeerState::Connected));
-    run_session(stream, node_id, addr, true, listen_port)
+    run_session(stream, node_id, identity, addr, true, listen_port)
 }
 
 /// Статус автомата рукопожатия одного соединения. Переходы только вперёд.
@@ -111,6 +124,20 @@ impl Status {
     }
 }
 
+/// Криптография сессии: KEM-ключи и шифры направлений.
+/// Шифрование оппортунистическое: если пир прислал KEM-ключ в handshake,
+/// трафик после sync идёт через AES-256-GCM; иначе — открытым текстом.
+struct Crypto {
+    /// наша сессионная пара ML-KEM
+    kem: rize_security::KemKeyPair,
+    /// капсула для пира — шлём в своём sync
+    capsule_to_send: Option<Vec<u8>>,
+    /// шифр исходящего трафика (секрет из нашей инкапсуляции пиру)
+    tx: Option<rize_security::SessionCipher>,
+    /// шифр входящего трафика (секрет из капсулы пира)
+    rx: Option<rize_security::SessionCipher>,
+}
+
 /// Состояние одного соединения с пиром. У каждой сессии свой статус
 /// автомата, счётчик seq и writer — переходы одного пира не влияют
 /// на других. Писатель один на два потока (Mutex), чтобы фреймы
@@ -118,6 +145,8 @@ impl Status {
 struct Session {
     node_id: u64,
     session_id: u64,
+    /// идентичность узла — подпись KEM-ключа в handshake
+    identity: Arc<rize_security::Identity>,
     /// true, если это исходящее соединение (мы позвонили пиру)
     outgoing: bool,
     /// адрес пира на другом конце
@@ -128,7 +157,12 @@ struct Session {
     peer_id: AtomicU64,
     status: Status,
     seq: AtomicU64,
+    /// handshake/sync отправлены (гарантия «ровно один раз» на сессию:
+    /// автомат может перескакивать стадии на быстрых соединениях)
+    hs_sent: AtomicBool,
+    sync_sent: AtomicBool,
     writer: Mutex<TcpStream>,
+    crypto: Mutex<Crypto>,
 }
 
 /// Реестр активных сессий: отсев дублей по node_id пира, рассылка
@@ -213,6 +247,37 @@ fn gen_message_id() -> u128 {
     (nanos << 32) ^ COUNTER.fetch_add(1, Ordering::Relaxed) as u128
 }
 
+/// Кэш проверенных DSA-ключей пиров по их node_id.
+/// Привязка ключ <-> node_id неизменна (node_id — хэш ключа),
+/// поэтому инвалидация не нужна: ротация ключа = новый node_id.
+static KEY_CACHE: OnceLock<Mutex<HashMap<u64, Vec<u8>>>> = OnceLock::new();
+
+fn key_cache() -> &'static Mutex<HashMap<u64, Vec<u8>>> {
+    KEY_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn cached_key(node_id: u64) -> Option<Vec<u8>> {
+    key_cache().lock().unwrap().get(&node_id).cloned()
+}
+
+fn cache_key(node_id: u64, key: &[u8]) {
+    key_cache().lock().unwrap().insert(node_id, key.to_vec());
+}
+
+/// Политика «только шифрованные сессии»: handshake без KEM-ключа
+/// отклоняется. Закрывает downgrade-атаку, при которой MITM вырезает
+/// KEM-поля из рукопожатия и стороны соглашаются на plaintext.
+static REQUIRE_ENCRYPTION: AtomicBool = AtomicBool::new(false);
+
+/// Включает/выключает политику «только шифрованные сессии».
+pub fn set_require_encryption(required: bool) {
+    REQUIRE_ENCRYPTION.store(required, Ordering::Relaxed);
+}
+
+fn require_encryption() -> bool {
+    REQUIRE_ENCRYPTION.load(Ordering::Relaxed)
+}
+
 /// Отправляет текстовое сообщение пиру с node_id `to`.
 /// Сообщение флудится по mesh: каждый узел ретранслирует его всем
 /// online-пирам, пока оно не дойдёт до получателя (дедупликация по id).
@@ -257,6 +322,7 @@ static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
 impl Session {
     fn new(
         node_id: u64,
+        identity: Arc<rize_security::Identity>,
         outgoing: bool,
         remote: SocketAddr,
         listen_port: u16,
@@ -265,21 +331,39 @@ impl Session {
         Ok(Self {
             node_id,
             session_id: NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed),
+            identity,
             outgoing,
             remote,
             listen_port,
             peer_id: AtomicU64::new(0),
             status: Status::new(),
             seq: AtomicU64::new(1),
+            hs_sent: AtomicBool::new(false),
+            sync_sent: AtomicBool::new(false),
             writer: Mutex::new(stream),
+            crypto: Mutex::new(Crypto {
+                kem: rize_security::kem_generate(),
+                capsule_to_send: None,
+                tx: None,
+                rx: None,
+            }),
         })
     }
 
-    /// Шлёт один пакет через общий writer.
+    /// Шлёт один пакет через общий writer. После установки шифра
+    /// (статус online) пакеты уходят зашифрованными.
     fn send(&self, packet: &Packet) -> io::Result<()> {
         let n = self.seq.fetch_add(1, Ordering::Relaxed);
+        let payload = {
+            let crypto = self.crypto.lock().unwrap();
+            let plain = packet.encode();
+            match &crypto.tx {
+                Some(cipher) if self.status.get() == STATUS_ONLINE => cipher.encrypt(&plain),
+                _ => plain,
+            }
+        };
         let mut guard = self.writer.lock().unwrap();
-        write_frame(&mut guard, &Frame::new(self.node_id, n, packet.encode()))?;
+        write_frame(&mut guard, &Frame::new(self.node_id, n, payload))?;
         events::trace(PacketTrace {
             direction: PacketDirection::Out,
             addr: self.remote.to_string(),
@@ -293,6 +377,50 @@ impl Session {
     /// Принудительно закрывает сокет (остановка узла, вытеснение дубля).
     fn shutdown_socket(&self) {
         let _ = self.writer.lock().unwrap().shutdown(Shutdown::Both);
+    }
+
+    /// Строит handshake: полный (с DSA-ключом) или короткий —
+    /// если ключ пира уже в кэше, ключ опускается (~2,6 КБ экономии).
+    fn build_handshake(&self, full: bool) -> Packet {
+        let st: State = state::with_state(|st| *st);
+        let crypto = self.crypto.lock().unwrap();
+        let signature = self.identity.sign(&crypto.kem.public);
+        if full {
+            Packet::handshake_full(
+                st,
+                self.identity.public_key(),
+                &crypto.kem.public,
+                &signature,
+            )
+        } else {
+            Packet::handshake_cached(st, &crypto.kem.public, &signature)
+        }
+    }
+
+    /// Отправляет handshake (подписанный KEM-ключ) ровно один раз за сессию.
+    fn ensure_handshake_sent(&self) -> io::Result<()> {
+        if self.hs_sent.swap(true, Ordering::Relaxed) {
+            return Ok(());
+        }
+        let peer_id = self.peer_id.load(Ordering::Relaxed);
+        let full = peer_id == 0 || cached_key(peer_id).is_none();
+        self.send(&self.build_handshake(full))
+    }
+
+    /// Отправляет sync (с KEM-капсулой, если пир прислал ключ) ровно один раз.
+    fn ensure_sync_sent(&self) -> io::Result<()> {
+        if self.sync_sent.swap(true, Ordering::Relaxed) {
+            return Ok(());
+        }
+        let st: State = state::with_state(|st| *st);
+        let packet = {
+            let crypto = self.crypto.lock().unwrap();
+            match &crypto.capsule_to_send {
+                Some(capsule) => Packet::sync_capsule(st, capsule),
+                None => Packet::sync(st),
+            }
+        };
+        self.send(&packet)
     }
 
     /// Закрепляет сессию за пиром. Если с этим пиром уже есть активная
@@ -362,12 +490,14 @@ enum SessionEnd {
 fn run_session(
     mut stream: TcpStream,
     node_id: u64,
+    identity: Arc<rize_security::Identity>,
     remote: SocketAddr,
     outgoing: bool,
     listen_port: u16,
 ) -> io::Result<SessionEnd> {
     let session = Arc::new(Session::new(
         node_id,
+        identity,
         outgoing,
         remote,
         listen_port,
@@ -417,7 +547,36 @@ fn session_reader(
             return Ok(SessionEnd::Duplicate);
         }
 
-        let packet = Packet::decode(&frame.payload)?;
+        let packet = {
+            let crypto = session.crypto.lock().unwrap();
+            match &crypto.rx {
+                Some(cipher) => {
+                    match cipher
+                        .decrypt(&frame.payload)
+                        .and_then(|plain| Packet::decode(&plain).ok())
+                    {
+                        Some(p) => p,
+                        // дубликат sync мог уйти открытым текстом до того,
+                        // как у пира появился наш ключ, — принимаем только его
+                        None => match Packet::decode(&frame.payload) {
+                            Ok(p) if p.kind == PacketKind::Sync => p,
+                            _ => {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::InvalidData,
+                                    format!(
+                                        "пакет не расшифровался: seq {} len {} origin {:016x}",
+                                        frame.seq,
+                                        frame.payload.len(),
+                                        frame.origin
+                                    ),
+                                ));
+                            }
+                        },
+                    }
+                }
+                None => Packet::decode(&frame.payload)?,
+            }
+        };
         events::trace(PacketTrace {
             direction: PacketDirection::In,
             addr: remote.to_string(),
@@ -438,6 +597,10 @@ fn session_reader(
                     }
                 }
                 session.status.advance(STATUS_HANDSHAKE);
+                // отвечаем handshake сразу — иначе на быстром соединении
+                // тик packet_loop может не успеть, и пир останется без
+                // нашего KEM-ключа
+                session.ensure_handshake_sent()?;
             }
             PacketKind::Handshake => {
                 let peer_chain = packet.chain_id()?;
@@ -452,9 +615,101 @@ fn session_reader(
                         format!("чужая сеть: chain_id пира {peer_chain}, наш {own_chain}"),
                     ));
                 }
+                // пир прислал KEM-ключ — проверяем подпись идентичности:
+                // подпись покрывает kem_pub, а из dsa_pub выводится node_id,
+                // который обязан совпадать с origin фрейма. Без этого
+                // возможен MITM с подменой KEM-ключа.
+                if packet.data.len() > 4 {
+                    match packet.handshake_auth() {
+                        Some(HandshakeAuth::Full {
+                            dsa_pub,
+                            kem_pub,
+                            signature,
+                        }) => {
+                            if !rize_security::Identity::verify(dsa_pub, kem_pub, signature) {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::InvalidData,
+                                    "неверная подпись KEM-ключа в handshake",
+                                ));
+                            }
+                            if rize_security::node_id_of(dsa_pub) != frame.origin {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::InvalidData,
+                                    "публичный ключ не соответствует node_id пира",
+                                ));
+                            }
+                            // ключ проверен — кэшируем, чтобы в следующий раз
+                            // пир мог прислать короткий handshake
+                            cache_key(frame.origin, dsa_pub);
+                            let mut crypto = session.crypto.lock().unwrap();
+                            if crypto.tx.is_none()
+                                && let Some((capsule, secret)) =
+                                    rize_security::kem_encapsulate(kem_pub)
+                            {
+                                crypto.tx =
+                                    Some(rize_security::SessionCipher::from_shared_secret(&secret));
+                                crypto.capsule_to_send = Some(capsule);
+                            }
+                        }
+                        Some(HandshakeAuth::Cached { kem_pub, signature }) => {
+                            let Some(dsa_pub) = cached_key(frame.origin) else {
+                                // ключа пира у нас нет — просим полный
+                                // handshake, статус не двигаем
+                                session.send(&Packet::new(
+                                    PacketKind::NeedFullHandshake,
+                                    Vec::new(),
+                                ))?;
+                                continue;
+                            };
+                            if !rize_security::Identity::verify(&dsa_pub, kem_pub, signature) {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::InvalidData,
+                                    "неверная подпись KEM-ключа (кэшированный ключ)",
+                                ));
+                            }
+                            let mut crypto = session.crypto.lock().unwrap();
+                            if crypto.tx.is_none()
+                                && let Some((capsule, secret)) =
+                                    rize_security::kem_encapsulate(kem_pub)
+                            {
+                                crypto.tx =
+                                    Some(rize_security::SessionCipher::from_shared_secret(&secret));
+                                crypto.capsule_to_send = Some(capsule);
+                            }
+                        }
+                        None => {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "handshake с KEM-ключом без валидной структуры подписи",
+                            ));
+                        }
+                    }
+                } else if require_encryption() {
+                    // политика «только шифрованные сессии»: открытый
+                    // handshake (downgrade) отклоняем
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "пир без шифрования, а узел требует encrypted-сессии",
+                    ));
+                }
                 session.status.advance(STATUS_SYNC);
+                // handshake обязан уйти до sync (пир ждёт наш KEM-ключ),
+                // sync — сразу, не дожидаясь тика packet_loop
+                session.ensure_handshake_sent()?;
+                session.ensure_sync_sent()?;
             }
             PacketKind::Sync => {
+                // капсула от пира — восстанавливаем секрет его направления,
+                // им будет шифроваться входящий трафик
+                if let Some(capsule) = packet.kem_capsule() {
+                    let mut crypto = session.crypto.lock().unwrap();
+                    if crypto.rx.is_none()
+                        && let Some(secret) =
+                            rize_security::kem_decapsulate(capsule, &crypto.kem.secret)
+                    {
+                        crypto.rx = Some(rize_security::SessionCipher::from_shared_secret(&secret));
+                    }
+                }
                 if session.status.advance(STATUS_ONLINE) {
                     events::emit(NodeEvent::PeerOnline {
                         peer_id: frame.origin,
@@ -506,6 +761,11 @@ fn session_reader(
                     );
                 }
             }
+            PacketKind::NeedFullHandshake => {
+                // пир не знает наш DSA-ключ (короткий handshake не прошёл) —
+                // отправляем полный повторно
+                session.send(&session.build_handshake(true))?;
+            }
         }
     }
     Ok(SessionEnd::Closed)
@@ -518,13 +778,14 @@ fn packet_loop(session: &Arc<Session>) -> io::Result<()> {
     loop {
         let packet = match session.status.get() {
             STATUS_PREHANDSHAKE => Some(Packet::pre_handshake(session.listen_port)),
+            // handshake/sync шлются по факту (ensure_*), тик лишь подстраховывает
             STATUS_HANDSHAKE => {
-                let st: State = state::with_state(|st| *st);
-                Some(Packet::handshake(st))
+                session.ensure_handshake_sent()?;
+                None
             }
             STATUS_SYNC => {
-                let st: State = state::with_state(|st| *st);
-                Some(Packet::sync(st))
+                session.ensure_sync_sent()?;
+                None
             }
             STATUS_ONLINE => Some(Packet::ping(session.seq.load(Ordering::Relaxed))),
             _ => None,
@@ -539,7 +800,12 @@ fn packet_loop(session: &Arc<Session>) -> io::Result<()> {
 }
 
 /// Принимает входящие соединения до флага stop.
-pub fn start_listener(addr: SocketAddr, node_id: u64, stop: Arc<AtomicBool>) -> io::Result<()> {
+pub fn start_listener(
+    addr: SocketAddr,
+    node_id: u64,
+    identity: Arc<rize_security::Identity>,
+    stop: Arc<AtomicBool>,
+) -> io::Result<()> {
     let listener = TcpListener::bind(addr)?;
     listener.set_nonblocking(true)?;
     let listen_port = listener.local_addr()?.port();
@@ -551,8 +817,9 @@ pub fn start_listener(addr: SocketAddr, node_id: u64, stop: Arc<AtomicBool>) -> 
         match listener.accept() {
             Ok((stream, _)) => {
                 stream.set_nonblocking(false)?;
+                let identity = Arc::clone(&identity);
                 thread::spawn(move || {
-                    if let Err(e) = handle_connection(stream, node_id, listen_port) {
+                    if let Err(e) = handle_connection(stream, node_id, identity, listen_port) {
                         eprintln!("connection error: {e:?}");
                     }
                 });
@@ -566,12 +833,17 @@ pub fn start_listener(addr: SocketAddr, node_id: u64, stop: Arc<AtomicBool>) -> 
     Ok(())
 }
 
-fn handle_connection(s: TcpStream, node_id: u64, listen_port: u16) -> io::Result<()> {
+fn handle_connection(
+    s: TcpStream,
+    node_id: u64,
+    identity: Arc<rize_security::Identity>,
+    listen_port: u16,
+) -> io::Result<()> {
     let remote = s.peer_addr()?;
     s.set_read_timeout(Some(Duration::from_secs(60)))?;
     s.set_write_timeout(Some(Duration::from_secs(30)))?;
 
-    run_session(s, node_id, remote, false, listen_port)?;
+    run_session(s, node_id, identity, remote, false, listen_port)?;
     Ok(())
 }
 
@@ -593,8 +865,9 @@ mod tests {
     fn session(node_id: u64, outgoing: bool) -> (Arc<Session>, TcpStream) {
         let (client, peer_end) = tcp_pair();
         let remote = peer_end.peer_addr().unwrap();
+        let identity = Arc::new(rize_security::Identity::generate());
         (
-            Arc::new(Session::new(node_id, outgoing, remote, 0, client).unwrap()),
+            Arc::new(Session::new(node_id, identity, outgoing, remote, 0, client).unwrap()),
             peer_end,
         )
     }

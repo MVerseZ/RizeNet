@@ -699,6 +699,9 @@ open class Node: NodeProtocol, @unchecked Sendable {
     public func uniffiCloneHandle() -> UInt64 {
         return try! rustCall { uniffi_network_fn_clone_node(self.handle, $0) }
     }
+    /**
+     * Узел с эфемерной идентичностью (новые ключи на каждый запуск).
+     */
 public convenience init(config: NodeConfig) {
     let handle =
         try! rustCall() {
@@ -719,6 +722,20 @@ public convenience init(config: NodeConfig) {
         try! rustCall { uniffi_network_fn_free_node(handle, $0) }
     }
 
+    
+    /**
+     * Узел с постоянной идентичностью из файла ключа: node_id
+     * переживает перезапуск, KEM-ключи в handshake подписываются им.
+     */
+public static func fromKeyFile(config: NodeConfig, keyPath: String)throws  -> Node  {
+    return try  FfiConverterTypeNode_lift(try rustCallWithError(FfiConverterTypeNodeError_lift) {
+        uniffiCallStatus in
+    uniffi_network_fn_constructor_node_from_key_file(
+        FfiConverterTypeNodeConfig_lower(config),
+        FfiConverterString.lower(keyPath),uniffiCallStatus
+    )
+})
+}
     
 
     
@@ -877,6 +894,11 @@ public struct NodeConfig: Equatable, Hashable {
      * начальные пиры для gossip
      */
     public var seeds: [String]
+    /**
+     * политика «только шифрованные сессии»: пиры без KEM-ключа
+     * в handshake отклоняются (защита от downgrade-атаки)
+     */
+    public var requireEncryption: Bool
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
@@ -892,11 +914,16 @@ public struct NodeConfig: Equatable, Hashable {
          */httpAddr: String, 
         /**
          * начальные пиры для gossip
-         */seeds: [String]) {
+         */seeds: [String], 
+        /**
+         * политика «только шифрованные сессии»: пиры без KEM-ключа
+         * в handshake отклоняются (защита от downgrade-атаки)
+         */requireEncryption: Bool) {
         self.chainId = chainId
         self.listenAddr = listenAddr
         self.httpAddr = httpAddr
         self.seeds = seeds
+        self.requireEncryption = requireEncryption
     }
 
     
@@ -918,7 +945,8 @@ public struct FfiConverterTypeNodeConfig: FfiConverterRustBuffer {
                 chainId: FfiConverterUInt32.read(from: &buf), 
                 listenAddr: FfiConverterString.read(from: &buf), 
                 httpAddr: FfiConverterString.read(from: &buf), 
-                seeds: FfiConverterSequenceString.read(from: &buf)
+                seeds: FfiConverterSequenceString.read(from: &buf), 
+                requireEncryption: FfiConverterBool.read(from: &buf)
         )
     }
 
@@ -927,6 +955,7 @@ public struct FfiConverterTypeNodeConfig: FfiConverterRustBuffer {
         FfiConverterString.write(value.listenAddr, into: &buf)
         FfiConverterString.write(value.httpAddr, into: &buf)
         FfiConverterSequenceString.write(value.seeds, into: &buf)
+        FfiConverterBool.write(value.requireEncryption, into: &buf)
     }
 }
 
@@ -1052,6 +1081,11 @@ enum NodeError: Swift.Error, Equatable, Hashable, Foundation.LocalizedError {
      */
     case InvalidConfig(String
     )
+    /**
+     * не удалось загрузить/создать файл ключа
+     */
+    case KeyFile(String
+    )
 
     
 
@@ -1085,6 +1119,9 @@ public struct FfiConverterTypeNodeError: FfiConverterRustBuffer {
         case 2: return .InvalidConfig(
             try FfiConverterString.read(from: &buf)
             )
+        case 3: return .KeyFile(
+            try FfiConverterString.read(from: &buf)
+            )
 
          default: throw UniffiInternalError.unexpectedEnumCase
         }
@@ -1103,6 +1140,11 @@ public struct FfiConverterTypeNodeError: FfiConverterRustBuffer {
         
         case let .InvalidConfig(v1):
             writeInt(&buf, Int32(2))
+            FfiConverterString.write(v1, into: &buf)
+            
+        
+        case let .KeyFile(v1):
+            writeInt(&buf, Int32(3))
             FfiConverterString.write(v1, into: &buf)
             
         }
@@ -1542,7 +1584,10 @@ private let initializationResult: InitializationResult = {
     if (uniffi_network_checksum_method_node_stop() != 46668) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_network_checksum_constructor_node_new() != 12551) {
+    if (uniffi_network_checksum_constructor_node_from_key_file() != 29355) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_network_checksum_constructor_node_new() != 60113) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_network_checksum_method_nodeeventlistener_on_event() != 18691) {
