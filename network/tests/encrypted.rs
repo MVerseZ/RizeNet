@@ -5,17 +5,50 @@
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
-use std::sync::mpsc;
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
 use network::NodeEvent;
 use rize_security::{Identity, SessionCipher, kem_decapsulate, kem_encapsulate, kem_generate};
 
-/** Идентичность для серверной стороны теста. */
+/** Идентичность серверной стороны — одна на тестовый процесс,
+ * чтобы совпадала с глобальной идентичностью для подписи E2E. */
 fn test_identity() -> Arc<Identity> {
-    Arc::new(Identity::generate())
+    static ID: std::sync::OnceLock<Arc<Identity>> = std::sync::OnceLock::new();
+    ID.get_or_init(|| Arc::new(Identity::generate())).clone()
+}
+
+/// Подписчик событий один на процесс, а тестов несколько — рассылаем
+/// события всем подписавшимся каналам, тесты фильтруют по своему client_id.
+fn subscribe_events() -> mpsc::Receiver<NodeEvent> {
+    static SUBSCRIBERS: std::sync::OnceLock<Mutex<Vec<mpsc::Sender<NodeEvent>>>> =
+        std::sync::OnceLock::new();
+    let subscribers = SUBSCRIBERS.get_or_init(|| {
+        network::set_event_listener(Some(Arc::new(|event: NodeEvent| {
+            let senders = SUBSCRIBERS.get().unwrap().lock().unwrap();
+            for tx in senders.iter() {
+                let _ = tx.send(event.clone());
+            }
+        })));
+        Mutex::new(Vec::new())
+    });
+    let (tx, rx) = mpsc::channel();
+    subscribers.lock().unwrap().push(tx);
+    rx
+}
+
+/// Ждёт MessageReceived от конкретного автора, пропуская чужие события.
+fn wait_message_from(rx: &mpsc::Receiver<NodeEvent>, want_from: u64) -> String {
+    loop {
+        match rx.recv_timeout(Duration::from_secs(15)) {
+            Ok(NodeEvent::MessageReceived { from, text }) if from == want_from => {
+                return text;
+            }
+            Ok(_) => continue,
+            Err(_) => panic!("не дождались MessageReceived от {want_from:016x}"),
+        }
+    }
 }
 
 const SERVER_ID: u64 = 0x5E55E7;
@@ -71,9 +104,12 @@ fn read_encrypted_until_kind(stream: &mut TcpStream, cipher: &SessionCipher, wan
     panic!("не дождались зашифрованного пакета kind=0x{want:02x}");
 }
 
-/// Разбор handshake-пакета сервера: (dsa_pub или None, kem_pub, sig).
+/// Результат разбора handshake: (dsa_pub или None, kem_pub, lt_kem или None, sig).
+type ParsedHandshake = (Option<Vec<u8>>, Vec<u8>, Option<Vec<u8>>, Vec<u8>);
+
+/// Разбор handshake-пакета сервера.
 /// Раскладка: [kind][chain 4][mode][...].
-fn parse_handshake(payload: &[u8]) -> (Option<Vec<u8>>, Vec<u8>, Vec<u8>) {
+fn parse_handshake(payload: &[u8]) -> ParsedHandshake {
     let rest = &payload[5..]; // kind + chain_id
     match rest[0] {
         0x01 => {
@@ -82,29 +118,37 @@ fn parse_handshake(payload: &[u8]) -> (Option<Vec<u8>>, Vec<u8>, Vec<u8>) {
             let rest = &rest[3 + dsa_len..];
             let kem_len = u16::from_be_bytes(rest[0..2].try_into().unwrap()) as usize;
             let kem_pub = rest[2..2 + kem_len].to_vec();
-            let sig = rest[2 + kem_len..].to_vec();
-            (Some(dsa_pub), kem_pub, sig)
+            let rest = &rest[2 + kem_len..];
+            let lt_len = u16::from_be_bytes(rest[0..2].try_into().unwrap()) as usize;
+            let lt_kem = rest[2..2 + lt_len].to_vec();
+            let sig = rest[2 + lt_len..].to_vec();
+            (Some(dsa_pub), kem_pub, Some(lt_kem), sig)
         }
         0x02 => {
             let kem_len = u16::from_be_bytes(rest[1..3].try_into().unwrap()) as usize;
             let kem_pub = rest[3..3 + kem_len].to_vec();
             let sig = rest[3 + kem_len..].to_vec();
-            (None, kem_pub, sig)
+            (None, kem_pub, None, sig)
         }
         mode => panic!("неизвестный режим handshake: {mode:#x}"),
     }
 }
 
-/// Полный подписанный handshake от мока (mode 0x01).
+/// Полный подписанный handshake от мока (mode 0x01, с долгоживущим KEM).
 fn full_handshake(identity: &Identity, kem_pub: &[u8]) -> Vec<u8> {
     let dsa_pub = identity.public_key();
-    let sig = identity.sign(kem_pub);
+    let lt_kem = identity.kem_public();
+    let mut signed = kem_pub.to_vec();
+    signed.extend_from_slice(lt_kem);
+    let sig = identity.sign(&signed);
     let mut data = 1u32.to_be_bytes().to_vec();
     data.push(0x01);
     data.extend_from_slice(&(dsa_pub.len() as u16).to_be_bytes());
     data.extend_from_slice(dsa_pub);
     data.extend_from_slice(&(kem_pub.len() as u16).to_be_bytes());
     data.extend_from_slice(kem_pub);
+    data.extend_from_slice(&(lt_kem.len() as u16).to_be_bytes());
+    data.extend_from_slice(lt_kem);
     data.extend_from_slice(&sig);
     data
 }
@@ -148,23 +192,26 @@ fn connect(addr: std::net::SocketAddr) -> TcpStream {
     s
 }
 
-/// Проходит рукопожатие до конца, возвращает шифры направлений
-/// и DSA-ключ сервера (для кэша мока).
+/// Проходит рукопожатие до конца, возвращает шифры направлений,
+/// DSA-ключ сервера и его долгоживущий KEM (для кэша мока и E2E).
 fn do_handshake(
     s: &mut TcpStream,
     identity: &Identity,
     client_id: u64,
     use_cached: bool,
-) -> (SessionCipher, SessionCipher, Vec<u8>) {
+) -> (SessionCipher, SessionCipher, Vec<u8>, Vec<u8>) {
     let kem = kem_generate();
 
     read_plain_until_kind(s, 0x01);
     write_packet(s, client_id, 1, 0x01, &0u64.to_be_bytes());
 
     let handshake = read_plain_until_kind(s, 0x02);
-    let (server_dsa, server_kem_pub, server_sig) = parse_handshake(&handshake);
+    let (server_dsa, server_kem_pub, server_lt_kem, server_sig) = parse_handshake(&handshake);
     let server_dsa = server_dsa.expect("первый handshake сервера обязан быть полным");
-    assert!(Identity::verify(&server_dsa, &server_kem_pub, &server_sig));
+    let server_lt_kem = server_lt_kem.expect("полный handshake без долгоживущего KEM");
+    let mut signed = server_kem_pub.clone();
+    signed.extend_from_slice(&server_lt_kem);
+    assert!(Identity::verify(&server_dsa, &signed, &server_sig));
 
     let hs = if use_cached {
         cached_handshake(identity, &kem.public)
@@ -185,23 +232,20 @@ fn do_handshake(
         SessionCipher::from_shared_secret(&secret_tx),
         SessionCipher::from_shared_secret(&secret_rx),
         server_dsa,
+        server_lt_kem,
     )
 }
 
 #[test]
 fn encrypted_session_with_signed_kem_handshake() {
     let addr = spawn_server();
-
-    let (tx, rx) = mpsc::channel();
-    network::set_event_listener(Some(Arc::new(move |event: NodeEvent| {
-        let _ = tx.send(event);
-    })));
+    let rx = subscribe_events();
 
     let mut s = connect(addr);
     let identity = Identity::generate();
     let client_id = identity.node_id();
 
-    let (client_tx, client_rx, _) = do_handshake(&mut s, &identity, client_id, false);
+    let (client_tx, client_rx, _, _) = do_handshake(&mut s, &identity, client_id, false);
 
     // после sync весь трафик зашифрован
     let ping = read_encrypted_until_kind(&mut s, &client_rx, 0x04);
@@ -211,17 +255,11 @@ fn encrypted_session_with_signed_kem_handshake() {
     let mut msg = vec![0x08u8];
     msg.extend_from_slice(&777u128.to_be_bytes());
     msg.extend_from_slice(&SERVER_ID.to_be_bytes());
+    msg.push(0x00); // plaintext-флаги
     msg.extend_from_slice("тайное послание".as_bytes());
     write_raw(&mut s, client_id, 4, &client_tx.encrypt(&msg));
 
-    let event = loop {
-        match rx.recv_timeout(Duration::from_secs(10)) {
-            Ok(NodeEvent::MessageReceived { from, text }) => break (from, text),
-            Ok(_) => continue,
-            Err(_) => panic!("не дождались MessageReceived по зашифрованному каналу"),
-        }
-    };
-    assert_eq!(event, (client_id, "тайное послание".to_string()));
+    assert_eq!(wait_message_from(&rx, client_id), "тайное послание");
 }
 
 /// Кэш DSA-ключей: второе соединение идёт коротким handshake,
@@ -235,7 +273,7 @@ fn cached_handshake_and_need_full_flow() {
     // соединение 1: полный handshake, сервер кэширует наш ключ,
     // мы кэшируем ключ сервера
     let mut s1 = connect(addr);
-    let (_, _, server_dsa) = do_handshake(&mut s1, &identity, client_id, false);
+    let (_, _, server_dsa, _) = do_handshake(&mut s1, &identity, client_id, false);
     drop(s1);
 
     // соединение 2: сервер уже знает наш ключ — его handshake короткий;
@@ -245,7 +283,7 @@ fn cached_handshake_and_need_full_flow() {
     write_packet(&mut s2, client_id, 1, 0x01, &0u64.to_be_bytes());
 
     let handshake = read_plain_until_kind(&mut s2, 0x02);
-    let (dsa, server_kem_pub, server_sig) = parse_handshake(&handshake);
+    let (dsa, server_kem_pub, _, server_sig) = parse_handshake(&handshake);
     assert!(
         dsa.is_none(),
         "второй handshake сервера обязан быть коротким"
@@ -356,4 +394,74 @@ fn plaintext_rejected_when_encryption_required() {
     }
 
     network::set_require_encryption(false);
+}
+
+/// E2E: тело сообщения зашифровано долгоживущим KEM-ключом получателя
+/// и подписано автором — в обе стороны между узлом и моком.
+#[test]
+fn e2e_messages_between_node_and_mock() {
+    let addr = spawn_server();
+    let rx = subscribe_events();
+
+    let mut s = connect(addr);
+    let identity = Identity::generate();
+    let client_id = identity.node_id();
+
+    let (client_tx, client_rx, server_dsa, server_lt_kem) =
+        do_handshake(&mut s, &identity, client_id, false);
+    let server_id = test_identity().node_id();
+
+    // --- узел -> мок: E2E, зашифровано ключом мока (сервер закэшировал
+    // его из нашего полного handshake) ---
+    let delivered = network::send_message_to(client_id, "e2e от узла");
+    assert!(delivered >= 1);
+
+    let plain = read_encrypted_until_kind(&mut s, &client_rx, 0x08);
+    // [kind][id 16][to 8][flags 0x01][from 8][sig_len 2][sig][cap_len 2][capsule][ct]
+    assert_eq!(plain[25], 0x01, "сообщение обязано быть E2E");
+    let from = u64::from_be_bytes(plain[26..34].try_into().unwrap());
+    assert_eq!(from, server_id, "автор — узел");
+    let sig_len = u16::from_be_bytes(plain[34..36].try_into().unwrap()) as usize;
+    let sig = &plain[36..36 + sig_len];
+    let rest = &plain[36 + sig_len..];
+    let cap_len = u16::from_be_bytes(rest[0..2].try_into().unwrap()) as usize;
+    let capsule = &rest[2..2 + cap_len];
+    let ciphertext = &rest[2 + cap_len..];
+    // подпись сервера валидна, тело расшифровывается нашим ключом
+    let mut signed = plain[1..17].to_vec(); // id
+    signed.extend_from_slice(&plain[17..25]); // to
+    signed.extend_from_slice(&plain[26..34]); // from
+    signed.extend_from_slice(capsule);
+    signed.extend_from_slice(ciphertext);
+    assert!(Identity::verify(&server_dsa, &signed, sig));
+    let text = identity.e2e_decrypt(capsule, ciphertext).unwrap();
+    assert_eq!(text, "e2e от узла".as_bytes());
+
+    // --- мок -> узел: E2E на долгоживущий ключ сервера ---
+    // адресат — session node_id сервера (в тесте он не совпадает
+    // с identity-derived id, в проде Node сводит их)
+    let (capsule, ciphertext) =
+        rize_security::e2e_encrypt(&server_lt_kem, "e2e от мока".as_bytes()).unwrap();
+    let msg_id = 4242u128;
+    let mut signed = msg_id.to_be_bytes().to_vec();
+    signed.extend_from_slice(&SERVER_ID.to_be_bytes());
+    signed.extend_from_slice(&client_id.to_be_bytes());
+    signed.extend_from_slice(&capsule);
+    signed.extend_from_slice(&ciphertext);
+    let sig = identity.sign(&signed);
+
+    let mut body = msg_id.to_be_bytes().to_vec();
+    body.extend_from_slice(&SERVER_ID.to_be_bytes());
+    body.push(0x01);
+    body.extend_from_slice(&client_id.to_be_bytes());
+    body.extend_from_slice(&(sig.len() as u16).to_be_bytes());
+    body.extend_from_slice(&sig);
+    body.extend_from_slice(&(capsule.len() as u16).to_be_bytes());
+    body.extend_from_slice(&capsule);
+    body.extend_from_slice(&ciphertext);
+    let mut payload = vec![0x08u8];
+    payload.extend_from_slice(&body);
+    write_raw(&mut s, client_id, 9, &client_tx.encrypt(&payload));
+
+    assert_eq!(wait_message_from(&rx, client_id), "e2e от мока");
 }

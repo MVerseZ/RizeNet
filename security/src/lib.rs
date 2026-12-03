@@ -19,25 +19,38 @@ use sha2::{Digest, Sha256};
 /// Уровень стойкости ключей узла.
 const LEVEL: SecurityLevel = SecurityLevel::Level5;
 
-/// Пара ключей ML-DSA — идентичность узла.
+/// Пара ключей ML-DSA + долгоживущая пара ML-KEM — идентичность узла.
+/// DSA подписывает, долгоживущий KEM принимает E2E-сообщения:
+/// его публичная часть расходится в подписанных handshake.
 pub struct Identity {
     public_key: Vec<u8>,
     secret_key: Vec<u8>,
+    kem_public: Vec<u8>,
+    kem_secret: Vec<u8>,
 }
 
+/// Контекст HKDF для E2E-сообщений (отделён от сессионного шифрования).
+const E2E_CONTEXT: &str = "rizenet-e2e-v1";
+
+/// Магия формата файла ключа v2 (DSA + долгоживущий KEM).
+const KEY_FILE_MAGIC: &[u8; 4] = b"RZK2";
+
 impl Identity {
-    /// Генерирует новую случайную идентичность.
+    /// Генерирует новую случайную идентичность (DSA + KEM).
     pub fn generate() -> Self {
-        let pair = dsa::generate_keypair(LEVEL).expect("генерация ключей ML-DSA");
-        // DsaKeyPair реализует Drop (zeroize), поля двигаются только клоном
+        let dsa = dsa::generate_keypair(LEVEL).expect("генерация ключей ML-DSA");
+        let kem = kem::generate_keypair(LEVEL).expect("генерация ключей ML-KEM");
+        // KeyPair'ы реализуют Drop (zeroize), поля двигаются только клоном
         Self {
-            public_key: pair.public_key.clone(),
-            secret_key: pair.secret_key.clone(),
+            public_key: dsa.public_key.clone(),
+            secret_key: dsa.secret_key.clone(),
+            kem_public: kem.public_key.clone(),
+            kem_secret: kem.secret_key.clone(),
         }
     }
 
     /// Загружает идентичность из файла. Если файла нет — генерирует
-    /// новую и сохраняет. Формат: [pub_len u32 BE][public][secret].
+    /// новую и сохраняет.
     pub fn load_or_generate(path: impl AsRef<Path>) -> io::Result<Self> {
         let path = path.as_ref();
         match fs::read(path) {
@@ -60,25 +73,45 @@ impl Identity {
         }
     }
 
+    fn push_field(buf: &mut Vec<u8>, field: &[u8]) {
+        buf.extend_from_slice(&(field.len() as u32).to_be_bytes());
+        buf.extend_from_slice(field);
+    }
+
+    fn take_field<'a>(rest: &mut &'a [u8]) -> Option<&'a [u8]> {
+        let (len_bytes, tail) = rest.split_first_chunk::<4>()?;
+        let len = u32::from_be_bytes(*len_bytes) as usize;
+        let (field, tail) = tail.split_at_checked(len)?;
+        *rest = tail;
+        Some(field)
+    }
+
     /// Идентичность из байтов файла.
     pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
-        let (len_bytes, rest) = bytes.split_first_chunk::<4>()?;
-        let pub_len = u32::from_be_bytes(*len_bytes) as usize;
-        if rest.len() != pub_len + dsa::secret_key_size(LEVEL) {
+        let rest = bytes.strip_prefix(KEY_FILE_MAGIC.as_slice())?;
+        let mut rest = rest;
+        let public_key = Self::take_field(&mut rest)?.to_vec();
+        let secret_key = Self::take_field(&mut rest)?.to_vec();
+        let kem_public = Self::take_field(&mut rest)?.to_vec();
+        let kem_secret = Self::take_field(&mut rest)?.to_vec();
+        if !rest.is_empty() {
             return None;
         }
         Some(Self {
-            public_key: rest[..pub_len].to_vec(),
-            secret_key: rest[pub_len..].to_vec(),
+            public_key,
+            secret_key,
+            kem_public,
+            kem_secret,
         })
     }
 
     /// Байтовое представление для сохранения в файл.
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut buf = Vec::with_capacity(4 + self.public_key.len() + self.secret_key.len());
-        buf.extend_from_slice(&(self.public_key.len() as u32).to_be_bytes());
-        buf.extend_from_slice(&self.public_key);
-        buf.extend_from_slice(&self.secret_key);
+        let mut buf = KEY_FILE_MAGIC.to_vec();
+        Self::push_field(&mut buf, &self.public_key);
+        Self::push_field(&mut buf, &self.secret_key);
+        Self::push_field(&mut buf, &self.kem_public);
+        Self::push_field(&mut buf, &self.kem_secret);
         buf
     }
 
@@ -87,9 +120,15 @@ impl Identity {
         node_id_of(&self.public_key)
     }
 
-    /// Публичный ключ (для проверки подписей другими узлами).
+    /// Публичный ключ DSA (для проверки подписей другими узлами).
     pub fn public_key(&self) -> &[u8] {
         &self.public_key
+    }
+
+    /// Публичный долгоживущий KEM-ключ (публикуется в handshake,
+    /// на него пиры шифруют E2E-сообщения).
+    pub fn kem_public(&self) -> &[u8] {
+        &self.kem_public
     }
 
     /// Подписывает данные приватным ключом (ML-DSA).
@@ -101,6 +140,20 @@ impl Identity {
     pub fn verify(public_key: &[u8], data: &[u8], signature: &[u8]) -> bool {
         dsa::verify(data, signature, public_key).unwrap_or(false)
     }
+
+    /// Расшифровывает E2E-тело, адресованное этой идентичности.
+    pub fn e2e_decrypt(&self, capsule: &[u8], ciphertext: &[u8]) -> Option<Vec<u8>> {
+        let secret = kem_decapsulate(capsule, &self.kem_secret)?;
+        SessionCipher::from_secret_ctx(&secret, E2E_CONTEXT).decrypt(ciphertext)
+    }
+}
+
+/// Шифрует E2E-сообщение получателю по его долгоживущему KEM-ключу.
+/// Возвращает (капсула, nonce+шифротекст).
+pub fn e2e_encrypt(recipient_kem_pub: &[u8], plaintext: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
+    let (capsule, secret) = kem_encapsulate(recipient_kem_pub)?;
+    let cipher = SessionCipher::from_secret_ctx(&secret, E2E_CONTEXT);
+    Some((capsule, cipher.encrypt(plaintext)))
 }
 
 /// node_id, выведенный из публичного ключа ML-DSA (любого узла).
@@ -145,8 +198,14 @@ pub struct SessionCipher {
 
 impl SessionCipher {
     pub fn from_shared_secret(secret: &[u8]) -> Self {
+        Self::from_secret_ctx(secret, "rizenet-session-v1")
+    }
+
+    /// Ключ из общего секрета с явным контекстом HKDF
+    /// (разделение сессионного и E2E-шифрования).
+    pub fn from_secret_ctx(secret: &[u8], context: &str) -> Self {
         Self {
-            key: symmetric::derive_key(secret, Some("rizenet-session-v1")),
+            key: symmetric::derive_key(secret, Some(context)),
         }
     }
 
@@ -279,5 +338,28 @@ mod tests {
         assert!(a.decrypt(&tampered).is_none());
         // обрезанные данные
         assert!(a.decrypt(&wire[..5]).is_none());
+    }
+
+    #[test]
+    fn e2e_encrypt_decrypt_roundtrip() {
+        let recipient = Identity::generate();
+        let (capsule, ct) = e2e_encrypt(recipient.kem_public(), b"e2e secret").unwrap();
+
+        assert_eq!(recipient.e2e_decrypt(&capsule, &ct).unwrap(), b"e2e secret");
+        // в шифротексте нет открытого текста
+        assert!(!ct.windows(3).any(|w| w == b"e2e"));
+        // чужая идентичность не расшифрует
+        let stranger = Identity::generate();
+        assert!(stranger.e2e_decrypt(&capsule, &ct).is_none());
+    }
+
+    #[test]
+    fn identity_persists_kem_keys() {
+        let id = Identity::generate();
+        let restored = Identity::from_bytes(&id.to_bytes()).unwrap();
+        assert_eq!(id.kem_public(), restored.kem_public());
+        // E2E, зашифрованное до «перезапуска», расшифровывается после
+        let (capsule, ct) = e2e_encrypt(id.kem_public(), b"persistent").unwrap();
+        assert_eq!(restored.e2e_decrypt(&capsule, &ct).unwrap(), b"persistent");
     }
 }

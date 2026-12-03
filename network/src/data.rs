@@ -102,16 +102,36 @@ pub struct Packet {
 /// (ключ пира берётся из кэша по его node_id).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HandshakeAuth<'a> {
-    /// [dsa_pub][kem_pub][signature]
+    /// [dsa_pub][kem_pub][lt_kem_pub][signature]
     Full {
         dsa_pub: &'a [u8],
         kem_pub: &'a [u8],
+        /// долгоживущий KEM-ключ — на него шифруются E2E-сообщения
+        lt_kem_pub: &'a [u8],
         signature: &'a [u8],
     },
-    /// [kem_pub][signature] — DSA-ключ из кэша
+    /// [kem_pub][signature] — DSA и lt-KEM ключи из кэша
     Cached {
         kem_pub: &'a [u8],
         signature: &'a [u8],
+    },
+}
+
+/// Тело сообщения: открытый текст или E2E-шифрованный блок.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MessageBody<'a> {
+    /// flags 0x00 — открытый текст
+    Plain(&'a str),
+    /// flags 0x01 — зашифровано получателю, подписано автором
+    E2e {
+        /// автор (его node_id); у транзитных сообщений origin фрейма — ретранслятор
+        from: u64,
+        /// подпись автора над (id || to || from || capsule || ciphertext)
+        signature: &'a [u8],
+        /// KEM-капсула под долгоживущий ключ получателя
+        capsule: &'a [u8],
+        /// nonce + шифротекст
+        ciphertext: &'a [u8],
     },
 }
 
@@ -190,16 +210,24 @@ impl Packet {
     }
 
     /// Полный подписанный handshake:
-    /// [chain_id u32][0x01][dsa_len u16 BE][dsa_pub][kem_len u16 BE][kem_pub][signature].
-    /// Подпись ML-DSA (ключом идентичности узла) покрывает kem_pub —
-    /// MITM не может подменить KEM-ключ без чужого приватного ключа.
-    pub fn handshake_full(st: State, dsa_pub: &[u8], kem_pub: &[u8], signature: &[u8]) -> Self {
+    /// [chain_id u32][0x01][dsa_len u16 BE][dsa_pub][kem_len u16 BE][kem_pub]
+    /// [lt_kem_len u16 BE][lt_kem_pub][signature].
+    /// Подпись ML-DSA покрывает kem_pub || lt_kem_pub.
+    pub fn handshake_full(
+        st: State,
+        dsa_pub: &[u8],
+        kem_pub: &[u8],
+        lt_kem_pub: &[u8],
+        signature: &[u8],
+    ) -> Self {
         let mut data = st.to_vec();
         data.push(0x01);
         data.extend_from_slice(&(dsa_pub.len() as u16).to_be_bytes());
         data.extend_from_slice(dsa_pub);
         data.extend_from_slice(&(kem_pub.len() as u16).to_be_bytes());
         data.extend_from_slice(kem_pub);
+        data.extend_from_slice(&(lt_kem_pub.len() as u16).to_be_bytes());
+        data.extend_from_slice(lt_kem_pub);
         data.extend_from_slice(signature);
         Self::new(PacketKind::Handshake, data)
     }
@@ -230,13 +258,17 @@ impl Packet {
                 let (dsa_pub, rest) = rest.split_at_checked(dsa_len)?;
                 let (kem_len_bytes, rest) = rest.split_first_chunk::<2>()?;
                 let kem_len = u16::from_be_bytes(*kem_len_bytes) as usize;
-                let (kem_pub, signature) = rest.split_at_checked(kem_len)?;
+                let (kem_pub, rest) = rest.split_at_checked(kem_len)?;
+                let (lt_len_bytes, rest) = rest.split_first_chunk::<2>()?;
+                let lt_len = u16::from_be_bytes(*lt_len_bytes) as usize;
+                let (lt_kem_pub, signature) = rest.split_at_checked(lt_len)?;
                 if signature.is_empty() {
                     return None;
                 }
                 Some(HandshakeAuth::Full {
                     dsa_pub,
                     kem_pub,
+                    lt_kem_pub,
                     signature,
                 })
             }
@@ -355,36 +387,103 @@ impl Packet {
 
     /// Текстовое сообщение конкретному пиру (`to` — его node_id).
     /// id уникален — для дедупликации при ретрансляции по mesh.
+    /// Формат: [id u128][to u64][flags 0x00][текст utf8].
     pub fn message(id: u128, to: u64, text: &str) -> Self {
-        let mut data = Vec::with_capacity(24 + text.len());
+        let mut data = Vec::with_capacity(25 + text.len());
         data.extend_from_slice(&id.to_be_bytes());
         data.extend_from_slice(&to.to_be_bytes());
+        data.push(0x00);
         data.extend_from_slice(text.as_bytes());
         Self::new(PacketKind::Message, data)
     }
 
-    /// Разбор пакета Message: (id, node_id получателя, текст).
-    pub fn message_parts(&self) -> io::Result<(u128, u64, String)> {
+    /// E2E-сообщение: тело зашифровано долгоживущим KEM-ключом
+    /// получателя и подписано автором; ретрансляторы видят только `to`.
+    /// Формат: [id u128][to u64][0x01][from u64][sig_len u16][sig]
+    /// [capsule_len u16][capsule][nonce+шифротекст].
+    pub fn message_e2e(
+        id: u128,
+        to: u64,
+        from: u64,
+        signature: &[u8],
+        capsule: &[u8],
+        ciphertext: &[u8],
+    ) -> Self {
+        let mut data = Vec::new();
+        data.extend_from_slice(&id.to_be_bytes());
+        data.extend_from_slice(&to.to_be_bytes());
+        data.push(0x01);
+        data.extend_from_slice(&from.to_be_bytes());
+        data.extend_from_slice(&(signature.len() as u16).to_be_bytes());
+        data.extend_from_slice(signature);
+        data.extend_from_slice(&(capsule.len() as u16).to_be_bytes());
+        data.extend_from_slice(capsule);
+        data.extend_from_slice(ciphertext);
+        Self::new(PacketKind::Message, data)
+    }
+
+    /// Разбор пакета Message.
+    pub fn message_parts(&self) -> io::Result<(u128, u64, MessageBody<'_>)> {
         if self.kind != PacketKind::Message {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "message_parts вызван не для пакета Message",
             ));
         }
-        if self.data.len() < 24 {
+        if self.data.len() < 25 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!(
-                    "Message: ожидается минимум 24 байта (id + to), получено {}",
+                    "Message: ожидается минимум 25 байт (id + to + flags), получено {}",
                     self.data.len()
                 ),
             ));
         }
         let id = u128::from_be_bytes(self.data[..16].try_into().unwrap());
         let to = u64::from_be_bytes(self.data[16..24].try_into().unwrap());
-        let text = String::from_utf8(self.data[24..].to_vec())
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "Message: текст не в UTF-8"))?;
-        Ok((id, to, text))
+        let rest = &self.data[25..];
+        let body = match self.data[24] {
+            0x00 => MessageBody::Plain(std::str::from_utf8(rest).map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidData, "Message: текст не в UTF-8")
+            })?),
+            0x01 => {
+                let bad = |what: &str| {
+                    io::Error::new(io::ErrorKind::InvalidData, format!("E2E Message: {what}"))
+                };
+                if rest.len() < 8 {
+                    return Err(bad("нет from"));
+                }
+                let from = u64::from_be_bytes(rest[..8].try_into().unwrap());
+                let rest = &rest[8..];
+                let (sig_len_bytes, rest) = rest
+                    .split_first_chunk::<2>()
+                    .ok_or_else(|| bad("нет sig_len"))?;
+                let sig_len = u16::from_be_bytes(*sig_len_bytes) as usize;
+                let (signature, rest) = rest
+                    .split_at_checked(sig_len)
+                    .ok_or_else(|| bad("битая подпись"))?;
+                let (cap_len_bytes, rest) = rest
+                    .split_first_chunk::<2>()
+                    .ok_or_else(|| bad("нет capsule_len"))?;
+                let cap_len = u16::from_be_bytes(*cap_len_bytes) as usize;
+                let (capsule, ciphertext) = rest
+                    .split_at_checked(cap_len)
+                    .ok_or_else(|| bad("битая капсула"))?;
+                MessageBody::E2e {
+                    from,
+                    signature,
+                    capsule,
+                    ciphertext,
+                }
+            }
+            other => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("Message: неизвестные flags {other:#x}"),
+                ));
+            }
+        };
+        Ok((id, to, body))
     }
 
     /// chain_id из пакета Handshake (первые 4 байта; дальше может идти
@@ -522,23 +621,30 @@ mod tests {
                 .is_err()
         );
         // подписанный handshake: chain_id читается из первых 4 байт
-        let packet = Packet::handshake_full(State { chain_id: 7 }, b"dsa", b"kem", b"sig");
+        let packet = Packet::handshake_full(State { chain_id: 7 }, b"dsa", b"kem", b"lt", b"sig");
         assert_eq!(packet.chain_id().unwrap(), 7);
     }
 
     #[test]
     fn handshake_auth_roundtrip() {
         // полный формат
-        let packet =
-            Packet::handshake_full(State { chain_id: 1 }, b"pub-key", b"kem-key", b"signature");
+        let packet = Packet::handshake_full(
+            State { chain_id: 1 },
+            b"pub-key",
+            b"kem-key",
+            b"lt-kem-key",
+            b"signature",
+        );
         match packet.handshake_auth() {
             Some(HandshakeAuth::Full {
                 dsa_pub,
                 kem_pub,
+                lt_kem_pub,
                 signature,
             }) => {
                 assert_eq!(dsa_pub, b"pub-key");
                 assert_eq!(kem_pub, b"kem-key");
+                assert_eq!(lt_kem_pub, b"lt-kem-key");
                 assert_eq!(signature, b"signature");
             }
             other => panic!("ожидался Full, получено {other:?}"),
@@ -676,28 +782,71 @@ mod tests {
         let packet = Packet::message(0xDEAD_BEEF_CAFE, 0xABCD, "привет, mesh!");
         assert_eq!(packet.kind, PacketKind::Message);
 
-        let (id, to, text) = packet.message_parts().unwrap();
+        let (id, to, body) = packet.message_parts().unwrap();
         assert_eq!(id, 0xDEAD_BEEF_CAFE);
         assert_eq!(to, 0xABCD);
-        assert_eq!(text, "привет, mesh!");
+        assert_eq!(body, MessageBody::Plain("привет, mesh!"));
+    }
+
+    #[test]
+    fn message_e2e_roundtrip() {
+        let packet = Packet::message_e2e(7, 8, 9, b"sig", b"capsule", b"ciphertext");
+        let (id, to, body) = packet.message_parts().unwrap();
+        assert_eq!((id, to), (7, 8));
+        match body {
+            MessageBody::E2e {
+                from,
+                signature,
+                capsule,
+                ciphertext,
+            } => {
+                assert_eq!(from, 9);
+                assert_eq!(signature, b"sig");
+                assert_eq!(capsule, b"capsule");
+                assert_eq!(ciphertext, b"ciphertext");
+            }
+            other => panic!("ожидался E2e, получено {other:?}"),
+        }
     }
 
     #[test]
     fn message_parts_rejects_bad_data() {
         // не тот kind
         assert!(Packet::get_peers().message_parts().is_err());
-        // короче 24 байт (id + to)
+        // короче 25 байт (id + to + flags)
         assert!(
             Packet::new(PacketKind::Message, vec![1, 2, 3])
                 .message_parts()
                 .is_err()
         );
-        // текст не в UTF-8
+        // plaintext не в UTF-8
         let mut data = 1u128.to_be_bytes().to_vec();
         data.extend_from_slice(&2u64.to_be_bytes());
+        data.push(0x00);
         data.push(0xFF);
         assert!(
-            Packet::new(PacketKind::Message, data)
+            Packet::new(PacketKind::Message, data.clone())
+                .message_parts()
+                .is_err()
+        );
+        // неизвестные flags
+        let mut unknown = 1u128.to_be_bytes().to_vec();
+        unknown.extend_from_slice(&2u64.to_be_bytes());
+        unknown.push(0x7F);
+        unknown.extend_from_slice(b"body");
+        assert!(
+            Packet::new(PacketKind::Message, unknown)
+                .message_parts()
+                .is_err()
+        );
+        // E2E с битой раскладкой
+        let mut e2e = 1u128.to_be_bytes().to_vec();
+        e2e.extend_from_slice(&2u64.to_be_bytes());
+        e2e.push(0x01);
+        e2e.extend_from_slice(&3u64.to_be_bytes());
+        e2e.extend_from_slice(&999u16.to_be_bytes()); // sig_len больше данных
+        assert!(
+            Packet::new(PacketKind::Message, e2e)
                 .message_parts()
                 .is_err()
         );

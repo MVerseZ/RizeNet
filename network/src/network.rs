@@ -1,4 +1,4 @@
-use crate::data::{Frame, HandshakeAuth, Packet, PacketKind};
+use crate::data::{Frame, HandshakeAuth, MessageBody, Packet, PacketKind};
 use crate::events::{self, NodeEvent, PacketDirection, PacketTrace};
 use crate::protocol::{read_frame, write_frame};
 use rize_core::peers::{self, PeerState};
@@ -51,6 +51,7 @@ pub fn gossip_loop(
     identity: Arc<rize_security::Identity>,
     stop: Arc<AtomicBool>,
 ) {
+    ensure_node_identity(&identity);
     while !stop.load(Ordering::Relaxed) {
         let free_slots = peers::with_peers(|t| MAX_OUTBOUND.saturating_sub(t.outbound_count()));
         if free_slots > 0 {
@@ -247,21 +248,48 @@ fn gen_message_id() -> u128 {
     (nanos << 32) ^ COUNTER.fetch_add(1, Ordering::Relaxed) as u128
 }
 
-/// Кэш проверенных DSA-ключей пиров по их node_id.
-/// Привязка ключ <-> node_id неизменна (node_id — хэш ключа),
-/// поэтому инвалидация не нужна: ротация ключа = новый node_id.
-static KEY_CACHE: OnceLock<Mutex<HashMap<u64, Vec<u8>>>> = OnceLock::new();
+/// Проверенные ключи пира из полного handshake.
+#[derive(Clone)]
+struct PeerKeys {
+    /// ML-DSA — проверка подписей
+    dsa: Vec<u8>,
+    /// долгоживущий ML-KEM — шифрование E2E-сообщений пиру
+    lt_kem: Vec<u8>,
+}
 
-fn key_cache() -> &'static Mutex<HashMap<u64, Vec<u8>>> {
+/// Кэш проверенных ключей пиров по их node_id.
+/// Привязка ключ <-> node_id неизменна (node_id — хэш DSA-ключа),
+/// поэтому инвалидация не нужна: ротация ключа = новый node_id.
+static KEY_CACHE: OnceLock<Mutex<HashMap<u64, PeerKeys>>> = OnceLock::new();
+
+fn key_cache() -> &'static Mutex<HashMap<u64, PeerKeys>> {
     KEY_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn cached_key(node_id: u64) -> Option<Vec<u8>> {
+fn cached_key(node_id: u64) -> Option<PeerKeys> {
     key_cache().lock().unwrap().get(&node_id).cloned()
 }
 
-fn cache_key(node_id: u64, key: &[u8]) {
-    key_cache().lock().unwrap().insert(node_id, key.to_vec());
+fn cache_key(node_id: u64, dsa: &[u8], lt_kem: &[u8]) {
+    key_cache().lock().unwrap().insert(
+        node_id,
+        PeerKeys {
+            dsa: dsa.to_vec(),
+            lt_kem: lt_kem.to_vec(),
+        },
+    );
+}
+
+/// Идентичность узла для операций вне сессий (подпись E2E-сообщений).
+/// Устанавливается при старте listener'а/gossip — первый вызов wins.
+static NODE_IDENTITY: OnceLock<Arc<rize_security::Identity>> = OnceLock::new();
+
+pub(crate) fn ensure_node_identity(identity: &Arc<rize_security::Identity>) {
+    let _ = NODE_IDENTITY.set(Arc::clone(identity));
+}
+
+fn node_identity() -> Option<&'static Arc<rize_security::Identity>> {
+    NODE_IDENTITY.get()
 }
 
 /// Политика «только шифрованные сессии»: handshake без KEM-ключа
@@ -279,13 +307,40 @@ fn require_encryption() -> bool {
 }
 
 /// Отправляет текстовое сообщение пиру с node_id `to`.
-/// Сообщение флудится по mesh: каждый узел ретранслирует его всем
-/// online-пирам, пока оно не дойдёт до получателя (дедупликация по id).
+/// Если долгоживущий KEM-ключ получателя известен (из полного handshake),
+/// тело шифруется E2E и подписывается — ретрансляторы видят только `to`.
+/// Иначе — открытый текст (совместимость).
 /// Возвращает число сессий, которым сообщение ушло с этого узла.
 pub fn send_message_to(to: u64, text: &str) -> usize {
     let id = gen_message_id();
     mark_message_seen(id);
-    send_to_online_sessions(&Packet::message(id, to, text), None)
+
+    let packet = match (node_identity(), cached_key(to)) {
+        (Some(identity), Some(keys)) => {
+            match rize_security::e2e_encrypt(&keys.lt_kem, text.as_bytes()) {
+                Some((capsule, ciphertext)) => {
+                    let from = identity.node_id();
+                    let signature =
+                        identity.sign(&e2e_signed_bytes(id, to, from, &capsule, &ciphertext));
+                    Packet::message_e2e(id, to, from, &signature, &capsule, &ciphertext)
+                }
+                None => Packet::message(id, to, text),
+            }
+        }
+        _ => Packet::message(id, to, text),
+    };
+    send_to_online_sessions(&packet, None)
+}
+
+/// Байты, которые автор подписывает в E2E-сообщении.
+fn e2e_signed_bytes(id: u128, to: u64, from: u64, capsule: &[u8], ciphertext: &[u8]) -> Vec<u8> {
+    let mut buf = Vec::new();
+    buf.extend_from_slice(&id.to_be_bytes());
+    buf.extend_from_slice(&to.to_be_bytes());
+    buf.extend_from_slice(&from.to_be_bytes());
+    buf.extend_from_slice(capsule);
+    buf.extend_from_slice(ciphertext);
+    buf
 }
 
 /// Информация об активном соединении с пиром.
@@ -379,20 +434,27 @@ impl Session {
         let _ = self.writer.lock().unwrap().shutdown(Shutdown::Both);
     }
 
-    /// Строит handshake: полный (с DSA-ключом) или короткий —
-    /// если ключ пира уже в кэше, ключ опускается (~2,6 КБ экономии).
+    /// Строит handshake: полный (с DSA и долгоживущим KEM) или короткий —
+    /// если ключи пира уже в кэше, они опускаются (~2,6 КБ экономии).
+    /// Подпись покрывает эфемерный и долгоживущий KEM-ключи.
     fn build_handshake(&self, full: bool) -> Packet {
         let st: State = state::with_state(|st| *st);
         let crypto = self.crypto.lock().unwrap();
-        let signature = self.identity.sign(&crypto.kem.public);
         if full {
+            // полный: подпись покрывает эфемерный и долгоживущий KEM
+            let mut signed = crypto.kem.public.clone();
+            signed.extend_from_slice(self.identity.kem_public());
+            let signature = self.identity.sign(&signed);
             Packet::handshake_full(
                 st,
                 self.identity.public_key(),
                 &crypto.kem.public,
+                self.identity.kem_public(),
                 &signature,
             )
         } else {
+            // короткий: в пакете только эфемерный KEM, его и подписываем
+            let signature = self.identity.sign(&crypto.kem.public);
             Packet::handshake_cached(st, &crypto.kem.public, &signature)
         }
     }
@@ -624,12 +686,15 @@ fn session_reader(
                         Some(HandshakeAuth::Full {
                             dsa_pub,
                             kem_pub,
+                            lt_kem_pub,
                             signature,
                         }) => {
-                            if !rize_security::Identity::verify(dsa_pub, kem_pub, signature) {
+                            let mut signed = kem_pub.to_vec();
+                            signed.extend_from_slice(lt_kem_pub);
+                            if !rize_security::Identity::verify(dsa_pub, &signed, signature) {
                                 return Err(io::Error::new(
                                     io::ErrorKind::InvalidData,
-                                    "неверная подпись KEM-ключа в handshake",
+                                    "неверная подпись KEM-ключей в handshake",
                                 ));
                             }
                             if rize_security::node_id_of(dsa_pub) != frame.origin {
@@ -638,9 +703,9 @@ fn session_reader(
                                     "публичный ключ не соответствует node_id пира",
                                 ));
                             }
-                            // ключ проверен — кэшируем, чтобы в следующий раз
-                            // пир мог прислать короткий handshake
-                            cache_key(frame.origin, dsa_pub);
+                            // ключи проверены — кэшируем: DSA для подписей,
+                            // долгоживущий KEM для E2E-сообщений пиру
+                            cache_key(frame.origin, dsa_pub, lt_kem_pub);
                             let mut crypto = session.crypto.lock().unwrap();
                             if crypto.tx.is_none()
                                 && let Some((capsule, secret)) =
@@ -652,8 +717,8 @@ fn session_reader(
                             }
                         }
                         Some(HandshakeAuth::Cached { kem_pub, signature }) => {
-                            let Some(dsa_pub) = cached_key(frame.origin) else {
-                                // ключа пира у нас нет — просим полный
+                            let Some(keys) = cached_key(frame.origin) else {
+                                // ключей пира у нас нет — просим полный
                                 // handshake, статус не двигаем
                                 session.send(&Packet::new(
                                     PacketKind::NeedFullHandshake,
@@ -661,7 +726,7 @@ fn session_reader(
                                 ))?;
                                 continue;
                             };
-                            if !rize_security::Identity::verify(&dsa_pub, kem_pub, signature) {
+                            if !rize_security::Identity::verify(&keys.dsa, kem_pub, signature) {
                                 return Err(io::Error::new(
                                     io::ErrorKind::InvalidData,
                                     "неверная подпись KEM-ключа (кэшированный ключ)",
@@ -742,23 +807,55 @@ fn session_reader(
                 });
             }
             PacketKind::Message => {
-                let (id, to, text) = packet.message_parts()?;
+                let (id, to, body) = packet.message_parts()?;
                 // уже видели это сообщение — дубль ретрансляции, игнорируем
                 if !mark_message_seen(id) {
                     continue;
                 }
                 if to == session.node_id {
                     // сообщение нам — забираем, дальше не пересылаем
-                    events::emit(NodeEvent::MessageReceived {
-                        from: frame.origin,
-                        text,
-                    });
+                    match body {
+                        MessageBody::Plain(text) => {
+                            events::emit(NodeEvent::MessageReceived {
+                                from: frame.origin,
+                                text: text.to_string(),
+                            });
+                        }
+                        MessageBody::E2e {
+                            from,
+                            signature,
+                            capsule,
+                            ciphertext,
+                        } => {
+                            // подпись автора проверяем по кэшированному DSA
+                            let signed = e2e_signed_bytes(id, to, from, capsule, ciphertext);
+                            let verified = cached_key(from).is_some_and(|keys| {
+                                rize_security::Identity::verify(&keys.dsa, &signed, signature)
+                            });
+                            if !verified {
+                                eprintln!(
+                                    "[!] E2E-сообщение от {:016x} без валидной подписи — отброшено",
+                                    from
+                                );
+                                continue;
+                            }
+                            match session.identity.e2e_decrypt(capsule, ciphertext) {
+                                Some(plain) => match String::from_utf8(plain) {
+                                    Ok(text) => {
+                                        events::emit(NodeEvent::MessageReceived { from, text })
+                                    }
+                                    Err(_) => eprintln!("[!] E2E-сообщение не в UTF-8 — отброшено"),
+                                },
+                                None => {
+                                    eprintln!("[!] E2E-сообщение не расшифровалось — отброшено")
+                                }
+                            }
+                        }
+                    }
                 } else {
-                    // транзит по mesh: пересылаем всем online-пирам, кроме отправителя
-                    send_to_online_sessions(
-                        &Packet::message(id, to, &text),
-                        Some(session.session_id),
-                    );
+                    // транзит по mesh: пересылаем всем online-пирам, кроме отправителя;
+                    // E2E-тело непрозрачно — ретранслятор его не читает
+                    send_to_online_sessions(&packet, Some(session.session_id));
                 }
             }
             PacketKind::NeedFullHandshake => {
@@ -809,6 +906,7 @@ pub fn start_listener(
     let listener = TcpListener::bind(addr)?;
     listener.set_nonblocking(true)?;
     let listen_port = listener.local_addr()?.port();
+    ensure_node_identity(&identity);
     events::emit(NodeEvent::Listening {
         addr: listener.local_addr()?.to_string(),
     });

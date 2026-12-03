@@ -41,11 +41,12 @@ fn write_packet(stream: &mut TcpStream, origin: u64, seq: u64, kind: u8, data: &
     stream.write_all(&buf).unwrap();
 }
 
-/// Шлёт Message-пакет: [id u128][to u64][text].
+/// Шлёт Message-пакет: [id u128][to u64][flags 0x00][text].
 fn write_message(stream: &mut TcpStream, origin: u64, seq: u64, id: u128, to: u64, text: &str) {
     let mut data = Vec::new();
     data.extend_from_slice(&id.to_be_bytes());
     data.extend_from_slice(&to.to_be_bytes());
+    data.push(0x00);
     data.extend_from_slice(text.as_bytes());
     write_packet(stream, origin, seq, 0x08, &data);
 }
@@ -124,7 +125,7 @@ fn direct_messages_over_mesh() {
     let payload = read_until_kind(&mut b, 0x08);
     let to = u64::from_be_bytes(payload[17..25].try_into().unwrap());
     assert_eq!(to, CLIENT_B);
-    assert_eq!(String::from_utf8_lossy(&payload[25..]), "привет, B!");
+    assert_eq!(String::from_utf8_lossy(&payload[26..]), "привет, B!");
     // сервер не получатель — события MessageReceived быть не должно
     assert!(
         rx.recv_timeout(Duration::from_millis(500)).is_err(),
@@ -140,7 +141,7 @@ fn direct_messages_over_mesh() {
     let delivered = network::send_message_to(CLIENT_B, "сообщение от узла");
     assert_eq!(delivered, 2);
     let payload = read_until_kind(&mut b, 0x08);
-    assert_eq!(String::from_utf8_lossy(&payload[25..]), "сообщение от узла");
+    assert_eq!(String::from_utf8_lossy(&payload[26..]), "сообщение от узла");
     // и A тоже видит флуд-копию, адресованную B
     let payload = read_until_kind(&mut a, 0x08);
     let to = u64::from_be_bytes(payload[17..25].try_into().unwrap());
