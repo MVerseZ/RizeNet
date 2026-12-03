@@ -136,14 +136,11 @@ fn direct_messages_over_mesh() {
     write_message(&mut a, CLIENT_A, 12, 2002, CLIENT_B, "привет, B!");
     assert_no_message(&mut b, 3);
 
-    // 4. отправка с самого узла: B получает сообщение от сервера
-    // (флуд идёт всем online-сессиям, но потребляет его только адресат)
+    // 4. отправка с самого узла: B — прямой пир, доставка адресная,
+    // A копию НЕ получает (флуд только для неизвестных адресатов)
     let delivered = network::send_message_to(CLIENT_B, "сообщение от узла");
-    assert_eq!(delivered, 2);
+    assert_eq!(delivered, 1);
     let payload = read_until_kind(&mut b, 0x08);
     assert_eq!(String::from_utf8_lossy(&payload[26..]), "сообщение от узла");
-    // и A тоже видит флуд-копию, адресованную B
-    let payload = read_until_kind(&mut a, 0x08);
-    let to = u64::from_be_bytes(payload[17..25].try_into().unwrap());
-    assert_eq!(to, CLIENT_B);
+    assert_no_message(&mut a, 3);
 }

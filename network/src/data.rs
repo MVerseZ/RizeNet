@@ -156,6 +156,16 @@ pub enum PacketKind {
     /// Просьба прислать полный handshake (с DSA-ключом): у нас нет
     /// ключа пира в кэше для проверки короткого handshake
     NeedFullHandshake = 0x09,
+    /// Анонс достижимости для маршрутизации: [count u16 BE] +
+    /// count * ([node_id u64 BE][hops u8]) — «я могу доставить этим узлам»
+    Route = 0x0A,
+    /// Внешний адрес пира, как его видим мы: [ip 4][port u16 BE].
+    /// Шлётся при выходе в online — основа hole punching.
+    MyAddr = 0x0B,
+    /// Запрос на пробитие NAT: [from u64][target u64][ip 4][port u16 BE].
+    /// Маршрутизируется к target; получатель отвечает таким же пакетом
+    /// и одновременно звонит на указанный адрес.
+    Punch = 0x0C,
 }
 
 impl PacketKind {
@@ -171,6 +181,9 @@ impl PacketKind {
             PacketKind::Peers => "peers",
             PacketKind::Message => "message",
             PacketKind::NeedFullHandshake => "need_full_handshake",
+            PacketKind::Route => "route",
+            PacketKind::MyAddr => "my_addr",
+            PacketKind::Punch => "punch",
         }
     }
 }
@@ -385,6 +398,102 @@ impl Packet {
         Ok(u64::from_be_bytes(bytes))
     }
 
+    /// Внешний адрес пира, как его видим мы (для hole punching).
+    pub fn my_addr(addr: &SocketAddr) -> Self {
+        let SocketAddr::V4(v4) = addr else {
+            return Self::new(PacketKind::MyAddr, Vec::new());
+        };
+        let mut data = Vec::with_capacity(6);
+        data.extend_from_slice(&v4.ip().octets());
+        data.extend_from_slice(&v4.port().to_be_bytes());
+        Self::new(PacketKind::MyAddr, data)
+    }
+
+    /// Разбор MyAddr: внешний адрес.
+    pub fn addr_parts(&self) -> io::Result<SocketAddr> {
+        if self.kind != PacketKind::MyAddr || self.data.len() != 6 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "addr_parts: ожидается MyAddr с 6 байтами",
+            ));
+        }
+        Ok(SocketAddr::V4(SocketAddrV4::new(
+            Ipv4Addr::new(self.data[0], self.data[1], self.data[2], self.data[3]),
+            u16::from_be_bytes([self.data[4], self.data[5]]),
+        )))
+    }
+
+    /// Запрос на пробитие NAT: кто просит, к кому, и внешний адрес
+    /// просящего, на который нужно звонить.
+    /// Формат: [from u64][target u64][ip 4][port u16 BE] = 22 байта.
+    pub fn punch(from: u64, target: u64, addr: &SocketAddr) -> Self {
+        let SocketAddr::V4(v4) = addr else {
+            return Self::new(PacketKind::Punch, Vec::new());
+        };
+        let mut data = Vec::with_capacity(22);
+        data.extend_from_slice(&from.to_be_bytes());
+        data.extend_from_slice(&target.to_be_bytes());
+        data.extend_from_slice(&v4.ip().octets());
+        data.extend_from_slice(&v4.port().to_be_bytes());
+        Self::new(PacketKind::Punch, data)
+    }
+
+    /// Разбор Punch: (кто просит, к кому, внешний адрес просящего).
+    pub fn punch_parts(&self) -> io::Result<(u64, u64, SocketAddr)> {
+        if self.kind != PacketKind::Punch || self.data.len() != 22 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "punch_parts: ожидается Punch с 22 байтами",
+            ));
+        }
+        let from = u64::from_be_bytes(self.data[..8].try_into().unwrap());
+        let target = u64::from_be_bytes(self.data[8..16].try_into().unwrap());
+        let addr = SocketAddr::V4(SocketAddrV4::new(
+            Ipv4Addr::new(self.data[16], self.data[17], self.data[18], self.data[19]),
+            u16::from_be_bytes([self.data[20], self.data[21]]),
+        ));
+        Ok((from, target, addr))
+    }
+
+    /// Анонс достижимости: список (node_id, hops) — «этим узлам я
+    /// могу доставить за hops хопов». Основа маршрутизации mesh.
+    pub fn route(entries: &[(u64, u8)]) -> Self {
+        let mut data = Vec::with_capacity(2 + entries.len() * 9);
+        data.extend_from_slice(&(entries.len() as u16).to_be_bytes());
+        for (node_id, hops) in entries {
+            data.extend_from_slice(&node_id.to_be_bytes());
+            data.push(*hops);
+        }
+        Self::new(PacketKind::Route, data)
+    }
+
+    /// Разбор анонса достижимости: список (node_id, hops).
+    pub fn route_entries(&self) -> io::Result<Vec<(u64, u8)>> {
+        if self.kind != PacketKind::Route {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "route_entries вызван не для пакета Route",
+            ));
+        }
+        let (count_bytes, rest) = self
+            .data
+            .split_first_chunk::<2>()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Route: нет count"))?;
+        let count = u16::from_be_bytes(*count_bytes) as usize;
+        if rest.len() != count * 9 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("Route: {count} записей, но {} байт данных", rest.len()),
+            ));
+        }
+        Ok(rest
+            .as_chunks::<9>()
+            .0
+            .iter()
+            .map(|c| (u64::from_be_bytes(c[..8].try_into().unwrap()), c[8]))
+            .collect())
+    }
+
     /// Текстовое сообщение конкретному пиру (`to` — его node_id).
     /// id уникален — для дедупликации при ретрансляции по mesh.
     /// Формат: [id u128][to u64][flags 0x00][текст utf8].
@@ -528,6 +637,9 @@ impl Packet {
             0x07 => PacketKind::Peers,
             0x08 => PacketKind::Message,
             0x09 => PacketKind::NeedFullHandshake,
+            0x0A => PacketKind::Route,
+            0x0B => PacketKind::MyAddr,
+            0x0C => PacketKind::Punch,
             other => {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -558,6 +670,9 @@ mod tests {
             PacketKind::Peers,
             PacketKind::Message,
             PacketKind::NeedFullHandshake,
+            PacketKind::Route,
+            PacketKind::MyAddr,
+            PacketKind::Punch,
         ] {
             let packet = Packet::new(kind, vec![1, 2, 3]);
             let decoded = Packet::decode(&packet.encode()).unwrap();
@@ -775,6 +890,49 @@ mod tests {
         let packet = Packet::get_peers();
         assert_eq!(packet.kind, PacketKind::GetPeers);
         assert!(packet.data.is_empty());
+    }
+
+    #[test]
+    fn my_addr_and_punch_roundtrip() {
+        let addr: SocketAddr = "203.0.113.7:4567".parse().unwrap();
+
+        let packet = Packet::my_addr(&addr);
+        assert_eq!(packet.addr_parts().unwrap(), addr);
+
+        let packet = Packet::punch(0xAAA, 0xBBB, &addr);
+        let (from, target, got_addr) = packet.punch_parts().unwrap();
+        assert_eq!((from, target), (0xAAA, 0xBBB));
+        assert_eq!(got_addr, addr);
+
+        // битые длины
+        assert!(
+            Packet::new(PacketKind::MyAddr, vec![1, 2])
+                .addr_parts()
+                .is_err()
+        );
+        assert!(
+            Packet::new(PacketKind::Punch, vec![1; 10])
+                .punch_parts()
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn route_roundtrip() {
+        let packet = Packet::route(&[(0xAA, 1), (0xBB, 3)]);
+        let entries = packet.route_entries().unwrap();
+        assert_eq!(entries, vec![(0xAA, 1), (0xBB, 3)]);
+
+        // пустой анонс валиден
+        assert!(Packet::route(&[]).route_entries().unwrap().is_empty());
+        // битая длина
+        assert!(
+            Packet::new(PacketKind::Route, vec![0, 2, 1, 2, 3])
+                .route_entries()
+                .is_err()
+        );
+        // не тот kind
+        assert!(Packet::get_peers().route_entries().is_err());
     }
 
     #[test]

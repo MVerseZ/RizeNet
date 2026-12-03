@@ -175,6 +175,21 @@ fn rpc_dispatch(body: &[u8]) -> String {
                 _ => rpc_error(id, -32602, "Invalid params: нужны to (u64) и text (string)"),
             }
         }
+        Some(method) if method == "punchPeer" => {
+            // params: {"to": <node_id u64>} — инициировать hole punching
+            match request.params.get("to").and_then(Value::as_u64) {
+                Some(to) => {
+                    let sent = crate::network::punch_to(to);
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {"sent": sent},
+                    })
+                    .to_string()
+                }
+                None => rpc_error(id, -32602, "Invalid params: нужен to (u64)"),
+            }
+        }
         Some(method) if method == "getPeers" => {
             // список активных соединений узла
             let peers: Vec<Value> = crate::network::connected_peers()

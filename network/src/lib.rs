@@ -13,6 +13,7 @@ pub use events::{
 };
 pub use http::start_http_listener;
 pub use network::{
-    PeerInfo, connected_peers, gossip_loop, send_message_to, set_require_encryption, start_listener,
+    PeerInfo, connected_peers, gossip_loop, punch_to, send_message_to, set_require_encryption,
+    start_listener,
 };
 pub use node::{Node, NodeConfig, NodeError};

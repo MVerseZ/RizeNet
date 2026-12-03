@@ -164,6 +164,11 @@ struct Session {
     sync_sent: AtomicBool,
     writer: Mutex<TcpStream>,
     crypto: Mutex<Crypto>,
+    /// наш внешний адрес, как его видит этот пир (из пакета MyAddr)
+    external_addr: Mutex<Option<SocketAddr>>,
+    /// момент последнего входящего фрейма — для адаптивного keepalive:
+    /// если пир сам шлёт трафик, наш пинг можно пропустить
+    last_recv: Mutex<std::time::Instant>,
 }
 
 /// Реестр активных сессий: отсев дублей по node_id пира, рассылка
@@ -306,6 +311,188 @@ fn require_encryption() -> bool {
     REQUIRE_ENCRYPTION.load(Ordering::Relaxed)
 }
 
+/// Маршрут к узлу: через какую сессию отправлять и сколько хопов.
+#[derive(Clone, Copy)]
+struct Route {
+    session_id: u64,
+    hops: u8,
+}
+
+/// Максимальная длина маршрута — защита от разрастания таблицы
+/// и петлей анонсов в больших mesh.
+const MAX_ROUTE_HOPS: u8 = 4;
+
+/// Сколько записей отдаём в анонсе достижимости.
+const MAX_ROUTE_ANNOUNCE: usize = 64;
+
+/// Таблица маршрутов: node_id получателя -> следующий хоп.
+/// Прямые пиры в таблицу не входят — они и так в реестре сессий.
+static ROUTES: OnceLock<Mutex<HashMap<u64, Route>>> = OnceLock::new();
+
+fn routes() -> &'static Mutex<HashMap<u64, Route>> {
+    ROUTES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Анонс достижимости: прямые online-пиры (1 хоп) + известные маршруты.
+fn build_route_announcement(node_id: u64) -> Vec<(u64, u8)> {
+    let mut entries: Vec<(u64, u8)> = Vec::new();
+    {
+        let registry = registry().lock().unwrap();
+        for (peer_id, session_id) in &registry.by_peer {
+            if let Some(s) = registry.sessions.get(session_id)
+                && s.status.get() == STATUS_ONLINE
+                && s.node_id == node_id
+                && *peer_id != node_id
+            {
+                entries.push((*peer_id, 1));
+            }
+        }
+    }
+    {
+        let routes = routes().lock().unwrap();
+        for (id, route) in routes.iter() {
+            if *id != node_id && !entries.iter().any(|(e, _)| e == id) {
+                entries.push((*id, route.hops));
+            }
+        }
+    }
+    entries.sort_by_key(|(_, hops)| *hops);
+    entries.truncate(MAX_ROUTE_ANNOUNCE);
+    entries
+}
+
+/// Рассылает анонс достижимости всем online-сессиям узла.
+fn announce_routes(node_id: u64) {
+    let packet = Packet::route(&build_route_announcement(node_id));
+    send_to_online_sessions(&packet, None);
+}
+
+/// Адресная доставка: прямой пир или маршрут из таблицы.
+/// Возвращает true, если сообщение ушло адресно (флуд не нужен).
+fn forward_towards(to: u64, exclude_session: Option<u64>, packet: &Packet) -> bool {
+    // 1. прямой пир
+    let direct_session = registry().lock().unwrap().by_peer.get(&to).copied();
+    if let Some(session_id) = direct_session
+        && Some(session_id) != exclude_session
+    {
+        let session = registry()
+            .lock()
+            .unwrap()
+            .sessions
+            .get(&session_id)
+            .cloned();
+        if let Some(s) = session
+            && s.status.get() == STATUS_ONLINE
+            && s.send(packet).is_ok()
+        {
+            return true;
+        }
+    }
+
+    // 2. маршрут из таблицы
+    let route = routes().lock().unwrap().get(&to).copied();
+    if let Some(route) = route {
+        if Some(route.session_id) == exclude_session {
+            // маршрут ведёт обратно к отправителю — это петля
+            return false;
+        }
+        let session = registry()
+            .lock()
+            .unwrap()
+            .sessions
+            .get(&route.session_id)
+            .cloned();
+        match session {
+            Some(s) if s.status.get() == STATUS_ONLINE && s.send(packet).is_ok() => return true,
+            _ => {
+                // маршрут протух — убираем, уйдём в флуд
+                routes().lock().unwrap().remove(&to);
+            }
+        }
+    }
+    false
+}
+
+/// Журнал недавних пробитий: защита от пинг-понга Punch-ответов
+/// (A просит B, B отвечает A, A не должен отвечать на ответ).
+static PUNCH_LOG: OnceLock<Mutex<HashMap<u64, std::time::Instant>>> = OnceLock::new();
+
+fn punch_log() -> &'static Mutex<HashMap<u64, std::time::Instant>> {
+    PUNCH_LOG.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn punch_recent(node_id: u64) -> bool {
+    punch_log()
+        .lock()
+        .unwrap()
+        .get(&node_id)
+        .is_some_and(|t| t.elapsed() < Duration::from_secs(30))
+}
+
+fn punch_mark(node_id: u64) {
+    punch_log()
+        .lock()
+        .unwrap()
+        .insert(node_id, std::time::Instant::now());
+}
+
+/// Есть ли уже прямое online-соединение с узлом.
+fn has_direct_session(node_id: u64) -> bool {
+    let registry = registry().lock().unwrap();
+    registry
+        .by_peer
+        .get(&node_id)
+        .and_then(|sid| registry.sessions.get(sid))
+        .is_some_and(|s| s.status.get() == STATUS_ONLINE)
+}
+
+/// Наш внешний адрес, каким его видят пиры (из любой online-сессии,
+/// получившей MyAddr). Нужен для hole punching.
+fn my_external_addr() -> Option<SocketAddr> {
+    let sessions: Vec<Arc<Session>> = registry()
+        .lock()
+        .unwrap()
+        .sessions
+        .values()
+        .cloned()
+        .collect();
+    sessions
+        .iter()
+        .filter(|s| s.status.get() == STATUS_ONLINE)
+        .find_map(|s| *s.external_addr.lock().unwrap())
+}
+
+/// Инициирует hole punching к узлу `target`: шлёт ему Punch со своим
+/// внешним адресом (адресно по маршруту или флудом). Получатель ответит
+/// своим адресом и позвонит; обе стороны попробуют прямое соединение.
+/// Возвращает число сессий, которым ушёл запрос (0 — нет пути/адреса).
+pub fn punch_to(target: u64) -> usize {
+    let Some(addr) = my_external_addr() else {
+        return 0;
+    };
+    // наш id глазами пиров — из online-сессии (в проде совпадает
+    // с identity.node_id()); fallback — идентичность
+    let node_id = {
+        let registry = registry().lock().unwrap();
+        registry
+            .sessions
+            .values()
+            .find(|s| s.status.get() == STATUS_ONLINE)
+            .map(|s| s.node_id)
+    }
+    .or_else(|| node_identity().map(|i| i.node_id()));
+    let Some(node_id) = node_id else {
+        return 0;
+    };
+    punch_mark(target);
+    let packet = Packet::punch(node_id, target, &addr);
+    if forward_towards(target, None, &packet) {
+        1
+    } else {
+        send_to_online_sessions(&packet, None)
+    }
+}
+
 /// Отправляет текстовое сообщение пиру с node_id `to`.
 /// Если долгоживущий KEM-ключ получателя известен (из полного handshake),
 /// тело шифруется E2E и подписывается — ретрансляторы видят только `to`.
@@ -329,7 +516,12 @@ pub fn send_message_to(to: u64, text: &str) -> usize {
         }
         _ => Packet::message(id, to, text),
     };
-    send_to_online_sessions(&packet, None)
+    // адресно, если знаем путь; иначе флуд по mesh
+    if forward_towards(to, None, &packet) {
+        1
+    } else {
+        send_to_online_sessions(&packet, None)
+    }
 }
 
 /// Байты, которые автор подписывает в E2E-сообщении.
@@ -402,6 +594,8 @@ impl Session {
                 tx: None,
                 rx: None,
             }),
+            external_addr: Mutex::new(None),
+            last_recv: Mutex::new(std::time::Instant::now()),
         })
     }
 
@@ -525,7 +719,8 @@ impl Session {
     }
 
     /// Снимает регистрацию сессии: слот пира, если он всё ещё наш
-    /// (дубль-победитель мог уже занять его — тогда не трогаем).
+    /// (дубль-победитель мог уже занять его — тогда не трогаем),
+    /// и маршруты, ведшие через эту сессию.
     fn release(&self) {
         let mut registry = registry().lock().unwrap();
         registry.sessions.remove(&self.session_id);
@@ -534,6 +729,12 @@ impl Session {
         if peer_id != 0 && registry.by_peer.get(&peer_id) == Some(&self.session_id) {
             registry.by_peer.remove(&peer_id);
         }
+        drop(registry);
+
+        routes()
+            .lock()
+            .unwrap()
+            .retain(|_, route| route.session_id != self.session_id);
     }
 }
 
@@ -600,6 +801,7 @@ fn session_reader(
     session: &Arc<Session>,
 ) -> io::Result<SessionEnd> {
     while let Some(frame) = read_frame(stream)? {
+        *session.last_recv.lock().unwrap() = std::time::Instant::now();
         // первый фрейм выдаёт node_id пира — проверяем на дубль
         if session.peer_id.load(Ordering::Relaxed) == 0 && !session.claim_peer(frame.origin)? {
             events::emit(NodeEvent::DuplicateDropped {
@@ -782,6 +984,11 @@ fn session_reader(
                     });
                     // только что вышли в online — запросим у пира его узлы
                     session.send(&Packet::get_peers())?;
+                    // и сообщим пиру его внешний адрес, каким видим его мы —
+                    // пригодится для hole punching
+                    session.send(&Packet::my_addr(&remote))?;
+                    // топология изменилась — сообщим соседям, кого теперь достижим
+                    announce_routes(session.node_id);
                 }
             }
             PacketKind::Ping => {
@@ -853,9 +1060,40 @@ fn session_reader(
                         }
                     }
                 } else {
-                    // транзит по mesh: пересылаем всем online-пирам, кроме отправителя;
-                    // E2E-тело непрозрачно — ретранслятор его не читает
-                    send_to_online_sessions(&packet, Some(session.session_id));
+                    // адресная доставка по маршруту; флуд — только если
+                    // путь к получателю неизвестен
+                    if !forward_towards(to, Some(session.session_id), &packet) {
+                        send_to_online_sessions(&packet, Some(session.session_id));
+                    }
+                }
+            }
+            PacketKind::Route => {
+                // анонс достижимости от соседа: запоминаем, через какую
+                // сессию какие узлы достижимы (предпочитаем короткие пути)
+                for (id, hops) in packet.route_entries()? {
+                    if id == session.node_id {
+                        continue;
+                    }
+                    let new_hops = hops.saturating_add(1);
+                    if new_hops > MAX_ROUTE_HOPS {
+                        continue;
+                    }
+                    let mut routes = routes().lock().unwrap();
+                    let better = match routes.get(&id) {
+                        Some(existing) => {
+                            existing.session_id == session.session_id || new_hops < existing.hops
+                        }
+                        None => true,
+                    };
+                    if better {
+                        routes.insert(
+                            id,
+                            Route {
+                                session_id: session.session_id,
+                                hops: new_hops,
+                            },
+                        );
+                    }
                 }
             }
             PacketKind::NeedFullHandshake => {
@@ -863,36 +1101,120 @@ fn session_reader(
                 // отправляем полный повторно
                 session.send(&session.build_handshake(true))?;
             }
+            PacketKind::MyAddr => {
+                // пир сообщил наш внешний адрес, каким видит его он
+                let addr = packet.addr_parts()?;
+                *session.external_addr.lock().unwrap() = Some(addr);
+            }
+            PacketKind::Punch => {
+                let (from, target, punch_addr) = packet.punch_parts()?;
+                if target == session.node_id {
+                    // пробитие просят у нас
+                    // 1. отвечаем своим внешним адресом — но только если
+                    //    недавно сами не писали этому узлу (анти-пинг-понг)
+                    if !punch_recent(from)
+                        && let Some(ours) = my_external_addr()
+                    {
+                        punch_mark(from);
+                        let reply = Packet::punch(session.node_id, from, &ours);
+                        // ответ должен уйти именно запросившему — в том числе
+                        // через ту же сессию, по которой пришёл запрос
+                        if !forward_towards(from, None, &reply) {
+                            send_to_online_sessions(&reply, None);
+                        }
+                    }
+                    // 2. звоним на адрес просящего, если прямого соединения
+                    // с ним ещё нет; успех — прямой путь, неудача — остаётся
+                    // маршрут через mesh
+                    if !has_direct_session(from) {
+                        let node_id = session.node_id;
+                        let identity = Arc::clone(&session.identity);
+                        let listen_port = session.listen_port;
+                        thread::spawn(move || {
+                            if let Ok(stream) =
+                                TcpStream::connect_timeout(&punch_addr, CONNECT_TIMEOUT)
+                            {
+                                let _ = stream.set_nodelay(true);
+                                let _ = stream.set_read_timeout(Some(Duration::from_secs(60)));
+                                let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
+                                let _ = run_session(
+                                    stream,
+                                    node_id,
+                                    identity,
+                                    punch_addr,
+                                    true,
+                                    listen_port,
+                                );
+                            }
+                        });
+                    }
+                } else {
+                    // транзит: доставим адресно или флудом
+                    if !forward_towards(target, Some(session.session_id), &packet) {
+                        send_to_online_sessions(&packet, Some(session.session_id));
+                    }
+                }
+            }
         }
     }
     Ok(SessionEnd::Closed)
 }
 
-/// Шлёт пакет по текущему статусу сессии:
-/// 0x1 prehandshake, 0x2 handshake, 0x3 sync, 0x4 ping.
+/// Интервал keepalive по возрасту сессии: свежие сессии пингуются
+/// часто (отзывчивость), устоявшиеся — редко (батарея мобильных;
+/// TCP-маппинг NAT живёт долго и без частых пакетов).
+fn ping_interval(session_age: Duration) -> Duration {
+    if session_age < Duration::from_secs(10) {
+        PACKET_INTERVAL // 500 мс
+    } else if session_age < Duration::from_secs(60) {
+        Duration::from_secs(5)
+    } else {
+        Duration::from_secs(25)
+    }
+}
+
+/// Как часто освежаем анонсы маршрутизации.
+const ROUTE_ANNOUNCE_INTERVAL: Duration = Duration::from_secs(30);
+
+/// Шлёт пакеты по текущему статусу сессии:
+/// 0x1 prehandshake, 0x2/0x3 подстраховка handshake/sync, 0x4 ping.
+/// Пинг адаптивный: интервал растёт с возрастом сессии, а при живом
+/// входящем трафике пинг пропускается (пакеты пира уже держат NAT).
 /// Выходит с ошибкой, когда пир недоступен.
 fn packet_loop(session: &Arc<Session>) -> io::Result<()> {
+    let created = std::time::Instant::now();
+    let mut last_ping = std::time::Instant::now() - PACKET_INTERVAL;
+    let mut last_announce = std::time::Instant::now();
+
     loop {
-        let packet = match session.status.get() {
-            STATUS_PREHANDSHAKE => Some(Packet::pre_handshake(session.listen_port)),
+        let mut sleep = PACKET_INTERVAL;
+        match session.status.get() {
+            STATUS_PREHANDSHAKE => session.send(&Packet::pre_handshake(session.listen_port))?,
             // handshake/sync шлются по факту (ensure_*), тик лишь подстраховывает
-            STATUS_HANDSHAKE => {
-                session.ensure_handshake_sent()?;
-                None
-            }
-            STATUS_SYNC => {
-                session.ensure_sync_sent()?;
-                None
-            }
-            STATUS_ONLINE => Some(Packet::ping(session.seq.load(Ordering::Relaxed))),
-            _ => None,
-        };
+            STATUS_HANDSHAKE => session.ensure_handshake_sent()?,
+            STATUS_SYNC => session.ensure_sync_sent()?,
+            STATUS_ONLINE => {
+                sleep = Duration::from_millis(100); // гранулярность планировщика
+                let interval = ping_interval(created.elapsed());
 
-        if let Some(p) = packet {
-            session.send(&p)?;
+                if last_announce.elapsed() >= ROUTE_ANNOUNCE_INTERVAL {
+                    let entries = build_route_announcement(session.node_id);
+                    session.send(&Packet::route(&entries))?;
+                    last_announce = std::time::Instant::now();
+                }
+
+                if last_ping.elapsed() >= interval {
+                    // пир молчит дольше интервала? только тогда пингуем сами
+                    let idle = session.last_recv.lock().unwrap().elapsed() >= interval;
+                    if idle {
+                        session.send(&Packet::ping(session.seq.load(Ordering::Relaxed)))?;
+                    }
+                    last_ping = std::time::Instant::now();
+                }
+            }
+            _ => {}
         }
-
-        thread::sleep(PACKET_INTERVAL);
+        thread::sleep(sleep);
     }
 }
 
@@ -968,6 +1290,28 @@ mod tests {
             Arc::new(Session::new(node_id, identity, outgoing, remote, 0, client).unwrap()),
             peer_end,
         )
+    }
+
+    #[test]
+    fn ping_interval_grows_with_session_age() {
+        assert_eq!(ping_interval(Duration::from_secs(0)), PACKET_INTERVAL);
+        assert_eq!(ping_interval(Duration::from_secs(9)), PACKET_INTERVAL);
+        assert_eq!(
+            ping_interval(Duration::from_secs(10)),
+            Duration::from_secs(5)
+        );
+        assert_eq!(
+            ping_interval(Duration::from_secs(59)),
+            Duration::from_secs(5)
+        );
+        assert_eq!(
+            ping_interval(Duration::from_secs(60)),
+            Duration::from_secs(25)
+        );
+        assert_eq!(
+            ping_interval(Duration::from_secs(3600)),
+            Duration::from_secs(25)
+        );
     }
 
     #[test]
