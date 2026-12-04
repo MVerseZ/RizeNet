@@ -12,6 +12,7 @@ pub mod protocol;
 pub mod registry;
 pub mod routing;
 pub mod session;
+pub(crate) mod store;
 
 use std::time::Duration;
 
@@ -27,6 +28,6 @@ pub use http::start_http_listener;
 pub use keystore::set_require_encryption;
 pub use messages::send_message_to;
 pub use nat::punch_to;
-pub use node::{Node, NodeConfig, NodeError};
+pub use node::{MessageDto, Node, NodeConfig, NodeError};
 pub use registry::{PeerInfo, connected_peers};
 pub use session::start_listener;

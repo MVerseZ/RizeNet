@@ -757,11 +757,15 @@ internal object IntegrityCheckingUniffiLib {
     internal fun ensureInitialized() = Unit
     external fun uniffi_network_checksum_method_node_connected_peers(
     ): Int
+    external fun uniffi_network_checksum_method_node_history(
+    ): Int
     external fun uniffi_network_checksum_method_node_is_running(
     ): Int
     external fun uniffi_network_checksum_method_node_network_changed(
     ): Int
     external fun uniffi_network_checksum_method_node_node_id(
+    ): Int
+    external fun uniffi_network_checksum_method_node_pending_outbox(
     ): Int
     external fun uniffi_network_checksum_method_node_send_message(
     ): Int
@@ -809,12 +813,16 @@ internal object UniffiLib {
     ): Long
     external fun uniffi_network_fn_method_node_connected_peers(`ptr`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
+    external fun uniffi_network_fn_method_node_history(`ptr`: Long,`peer`: Long,`limit`: Int,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
     external fun uniffi_network_fn_method_node_is_running(`ptr`: Long,uniffi_out_err: Pointer, 
     ): Byte
     external fun uniffi_network_fn_method_node_network_changed(`ptr`: Long,uniffi_out_err: Pointer, 
     ): Unit
     external fun uniffi_network_fn_method_node_node_id(`ptr`: Long,uniffi_out_err: Pointer, 
     ): Long
+    external fun uniffi_network_fn_method_node_pending_outbox(`ptr`: Long,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
     external fun uniffi_network_fn_method_node_send_message(`ptr`: Long,`to`: Long,`text`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Int
     external fun uniffi_network_fn_method_node_set_listener(`ptr`: Long,`listener`: Long,uniffi_out_err: Pointer, 
@@ -944,7 +952,10 @@ private fun uniffiCheckContractApiVersion(lib: IntegrityCheckingUniffiLib) {
 }
 @Suppress("UNUSED_PARAMETER")
 private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
-    if ((lib.uniffi_network_checksum_method_node_connected_peers() and 0xFFFF) != 7882) {
+    if ((lib.uniffi_network_checksum_method_node_connected_peers() and 0xFFFF) != 49082) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_network_checksum_method_node_history() and 0xFFFF) != 26690) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_network_checksum_method_node_is_running() and 0xFFFF) != 53803) {
@@ -954,6 +965,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_network_checksum_method_node_node_id() and 0xFFFF) != 44334) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_network_checksum_method_node_pending_outbox() and 0xFFFF) != 40128) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_network_checksum_method_node_send_message() and 0xFFFF) != 9287) {
@@ -1425,6 +1439,12 @@ public interface NodeInterface {
      */
     fun `connectedPeers`(): List<PeerInfo>
     
+    /**
+     * История чата с пиром: последние `limit` сообщений по возрастанию
+     * времени. Пусто, если хранилище выключено (storage_dir не задан).
+     */
+    fun `history`(`peer`: kotlin.ULong, `limit`: kotlin.UInt): List<MessageDto>
+    
     fun `isRunning`(): kotlin.Boolean
     
     /**
@@ -1435,6 +1455,11 @@ public interface NodeInterface {
     fun `networkChanged`()
     
     fun `nodeId`(): kotlin.ULong
+    
+    /**
+     * Очередь исходящих, ожидающих доставки.
+     */
+    fun `pendingOutbox`(): List<MessageDto>
     
     /**
      * Отправляет текстовое сообщение пиру с node_id `to`.
@@ -1606,6 +1631,25 @@ open class Node: Disposable, AutoCloseable, NodeInterface
     }
     
 
+    
+    /**
+     * История чата с пиром: последние `limit` сообщений по возрастанию
+     * времени. Пусто, если хранилище выключено (storage_dir не задан).
+     */override fun `history`(`peer`: kotlin.ULong, `limit`: kotlin.UInt): List<MessageDto> {
+            return FfiConverterSequenceTypeMessageDto.lift(
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_network_fn_method_node_history(
+        it,
+        
+        FfiConverterULong.lower(`peer`),
+        FfiConverterUInt.lower(`limit`),_status)
+}
+    }
+    )
+    }
+    
+
     override fun `isRunning`(): kotlin.Boolean {
             return FfiConverterBoolean.lift(
     callWithHandle {
@@ -1641,6 +1685,22 @@ open class Node: Disposable, AutoCloseable, NodeInterface
     callWithHandle {
     uniffiRustCall() { _status ->
     UniffiLib.uniffi_network_fn_method_node_node_id(
+        it,
+        _status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Очередь исходящих, ожидающих доставки.
+     */override fun `pendingOutbox`(): List<MessageDto> {
+            return FfiConverterSequenceTypeMessageDto.lift(
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_network_fn_method_node_pending_outbox(
         it,
         _status)
 }
@@ -1780,6 +1840,99 @@ public object FfiConverterTypeNode: FfiConverter<Node, Long> {
 
 
 /**
+ * Сообщение из истории хранилища (FFI-форма: id — hex-строка,
+ * статус — строка "pending"/"delivered"/"received").
+ */
+data class MessageDto (
+    /**
+     * порядковый номер в журнале (курсор пагинации)
+     */
+    var `seq`: kotlin.ULong
+    , 
+    /**
+     * UNIX-time записи
+     */
+    var `ts`: kotlin.ULong
+    , 
+    /**
+     * id сообщения в hex
+     */
+    var `id`: kotlin.String
+    , 
+    /**
+     * собеседник (node_id пира)
+     */
+    var `peer`: kotlin.ULong
+    , 
+    /**
+     * автор сообщения
+     */
+    var `from`: kotlin.ULong
+    , 
+    /**
+     * true — исходящее
+     */
+    var `outgoing`: kotlin.Boolean
+    , 
+    /**
+     * "pending" | "delivered" | "received"
+     */
+    var `status`: kotlin.String
+    , 
+    var `text`: kotlin.String
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeMessageDto: FfiConverterRustBuffer<MessageDto> {
+    override fun read(buf: ByteBuffer): MessageDto {
+        return MessageDto(
+            FfiConverterULong.read(buf),
+            FfiConverterULong.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterULong.read(buf),
+            FfiConverterULong.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: MessageDto) = (
+            FfiConverterULong.allocationSize(value.`seq`) +
+            FfiConverterULong.allocationSize(value.`ts`) +
+            FfiConverterString.allocationSize(value.`id`) +
+            FfiConverterULong.allocationSize(value.`peer`) +
+            FfiConverterULong.allocationSize(value.`from`) +
+            FfiConverterBoolean.allocationSize(value.`outgoing`) +
+            FfiConverterString.allocationSize(value.`status`) +
+            FfiConverterString.allocationSize(value.`text`)
+    )
+
+    override fun write(value: MessageDto, buf: ByteBuffer) {
+            FfiConverterULong.write(value.`seq`, buf)
+            FfiConverterULong.write(value.`ts`, buf)
+            FfiConverterString.write(value.`id`, buf)
+            FfiConverterULong.write(value.`peer`, buf)
+            FfiConverterULong.write(value.`from`, buf)
+            FfiConverterBoolean.write(value.`outgoing`, buf)
+            FfiConverterString.write(value.`status`, buf)
+            FfiConverterString.write(value.`text`, buf)
+    }
+}
+
+
+
+/**
  * Конфигурация узла. Адреса — строки `"ip:port"`.
  */
 data class NodeConfig (
@@ -1808,6 +1961,12 @@ data class NodeConfig (
      * в handshake отклоняются (защита от downgrade-атаки)
      */
     var `requireEncryption`: kotlin.Boolean
+    , 
+    /**
+     * папка зашифрованного хранилища сообщений; пустая строка —
+     * хранилище выключено
+     */
+    var `storageDir`: kotlin.String
     
 ){
     
@@ -1829,6 +1988,7 @@ public object FfiConverterTypeNodeConfig: FfiConverterRustBuffer<NodeConfig> {
             FfiConverterString.read(buf),
             FfiConverterSequenceString.read(buf),
             FfiConverterBoolean.read(buf),
+            FfiConverterString.read(buf),
         )
     }
 
@@ -1837,7 +1997,8 @@ public object FfiConverterTypeNodeConfig: FfiConverterRustBuffer<NodeConfig> {
             FfiConverterString.allocationSize(value.`listenAddr`) +
             FfiConverterString.allocationSize(value.`httpAddr`) +
             FfiConverterSequenceString.allocationSize(value.`seeds`) +
-            FfiConverterBoolean.allocationSize(value.`requireEncryption`)
+            FfiConverterBoolean.allocationSize(value.`requireEncryption`) +
+            FfiConverterString.allocationSize(value.`storageDir`)
     )
 
     override fun write(value: NodeConfig, buf: ByteBuffer) {
@@ -1846,6 +2007,7 @@ public object FfiConverterTypeNodeConfig: FfiConverterRustBuffer<NodeConfig> {
             FfiConverterString.write(value.`httpAddr`, buf)
             FfiConverterSequenceString.write(value.`seeds`, buf)
             FfiConverterBoolean.write(value.`requireEncryption`, buf)
+            FfiConverterString.write(value.`storageDir`, buf)
     }
 }
 
@@ -1952,6 +2114,17 @@ sealed class NodeException: kotlin.Exception() {
             get() = "v1=${ v1 }"
     }
     
+    /**
+     * не удалось открыть хранилище сообщений
+     */
+    class Storage(
+        
+        val v1: kotlin.String
+        ) : NodeException() {
+        override val message
+            get() = "v1=${ v1 }"
+    }
+    
 
     
 
@@ -1978,6 +2151,9 @@ public object FfiConverterTypeNodeError : FfiConverterRustBuffer<NodeException> 
             3 -> NodeException.KeyFile(
                 FfiConverterString.read(buf),
                 )
+            4 -> NodeException.Storage(
+                FfiConverterString.read(buf),
+                )
             else -> throw RuntimeException("invalid error enum value, something is very wrong!!")
         }
     }
@@ -1998,6 +2174,11 @@ public object FfiConverterTypeNodeError : FfiConverterRustBuffer<NodeException> 
                 4UL
                 + FfiConverterString.allocationSize(value.v1)
             )
+            is NodeException.Storage -> (
+                // Add the size for the Int that specifies the variant plus the size needed for all fields
+                4UL
+                + FfiConverterString.allocationSize(value.v1)
+            )
         }
     }
 
@@ -2014,6 +2195,11 @@ public object FfiConverterTypeNodeError : FfiConverterRustBuffer<NodeException> 
             }
             is NodeException.KeyFile -> {
                 buf.putInt(3)
+                FfiConverterString.write(value.v1, buf)
+                Unit
+            }
+            is NodeException.Storage -> {
+                buf.putInt(4)
                 FfiConverterString.write(value.v1, buf)
                 Unit
             }
@@ -2442,6 +2628,34 @@ public object FfiConverterSequenceString: FfiConverterRustBuffer<List<kotlin.Str
         buf.putInt(value.size)
         value.iterator().forEach {
             FfiConverterString.write(it, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterSequenceTypeMessageDto: FfiConverterRustBuffer<List<MessageDto>> {
+    override fun read(buf: ByteBuffer): List<MessageDto> {
+        val len = buf.getInt()
+        return List<MessageDto>(len) {
+            FfiConverterTypeMessageDto.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<MessageDto>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypeMessageDto.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<MessageDto>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypeMessageDto.write(it, buf)
         }
     }
 }

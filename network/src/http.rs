@@ -175,6 +175,44 @@ fn rpc_dispatch(body: &[u8]) -> String {
                 _ => rpc_error(id, -32602, "Invalid params: нужны to (u64) и text (string)"),
             }
         }
+        Some(method) if method == "getHistory" => {
+            // params: {"peer": <node_id u64>, "limit": <число, по умолчанию 50>}
+            match request.params.get("peer").and_then(Value::as_u64) {
+                Some(peer) => {
+                    let limit = request
+                        .params
+                        .get("limit")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(50) as usize;
+                    let messages: Vec<Value> = crate::store::storage()
+                        .map(|st| {
+                            st.history(peer, limit, None)
+                                .iter()
+                                .map(record_json)
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {"count": messages.len(), "messages": messages},
+                    })
+                    .to_string()
+                }
+                None => rpc_error(id, -32602, "Invalid params: нужен peer (u64)"),
+            }
+        }
+        Some(method) if method == "getOutbox" => {
+            let pending: Vec<Value> = crate::store::storage()
+                .map(|st| st.pending().iter().map(record_json).collect())
+                .unwrap_or_default();
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {"count": pending.len(), "pending": pending},
+            })
+            .to_string()
+        }
         Some(method) if method == "punchPeer" => {
             // params: {"to": <node_id u64>} — инициировать hole punching
             match request.params.get("to").and_then(Value::as_u64) {
@@ -229,6 +267,24 @@ fn rpc_error(id: Value, code: i64, message: &str) -> String {
         "error": {"code": code, "message": message},
     })
     .to_string()
+}
+
+/// JSON-представление записи истории для RPC.
+fn record_json(rec: &rize_storage::MessageRecord) -> Value {
+    json!({
+        "seq": rec.seq,
+        "ts": rec.ts,
+        "id": format!("{:032x}", rec.id),
+        "peer": rec.peer,
+        "from": rec.from,
+        "outgoing": rec.direction == rize_storage::Direction::Out,
+        "status": match rec.status {
+            rize_storage::MsgStatus::Pending => "pending",
+            rize_storage::MsgStatus::Delivered => "delivered",
+            rize_storage::MsgStatus::Received => "received",
+        },
+        "text": rec.text,
+    })
 }
 
 fn write_response(stream: &mut TcpStream, body: &str) -> io::Result<()> {

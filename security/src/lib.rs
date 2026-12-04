@@ -146,6 +146,14 @@ impl Identity {
         let secret = kem_decapsulate(capsule, &self.kem_secret)?;
         SessionCipher::from_secret_ctx(&secret, E2E_CONTEXT).decrypt(ciphertext)
     }
+
+    /// Шифр локального хранилища: ключ выводится HKDF от приватного
+    /// ключа идентичности (контекст отделён от сессий и E2E).
+    /// Отдельный ключевой файл не нужен — хранилище открывается
+    /// только вместе с node.key.
+    pub fn storage_cipher(&self) -> SessionCipher {
+        SessionCipher::from_secret_ctx(&self.secret_key, "rizenet-storage-v1")
+    }
 }
 
 /// Шифрует E2E-сообщение получателю по его долгоживущему KEM-ключу.

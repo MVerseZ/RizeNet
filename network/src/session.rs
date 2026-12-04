@@ -25,6 +25,7 @@ use crate::registry::{has_direct_session, registry, send_to_online_sessions};
 use crate::routing::{
     MAX_ROUTE_HOPS, Route, announce_routes, build_route_announcement, forward_towards, routes,
 };
+use crate::store;
 
 /// Как часто шлём пакет на ранних стадиях соединения.
 const PACKET_INTERVAL: Duration = Duration::from_millis(500);
@@ -556,6 +557,7 @@ fn session_reader(
                     // сообщение нам — забираем, дальше не пересылаем
                     match body {
                         MessageBody::Plain(text) => {
+                            store_incoming(frame.origin, id, text);
                             events::emit(NodeEvent::MessageReceived {
                                 from: frame.origin,
                                 text: text.to_string(),
@@ -582,6 +584,7 @@ fn session_reader(
                             match session.identity.e2e_decrypt(capsule, ciphertext) {
                                 Some(plain) => match String::from_utf8(plain) {
                                     Ok(text) => {
+                                        store_incoming(from, id, &text);
                                         events::emit(NodeEvent::MessageReceived { from, text })
                                     }
                                     Err(_) => eprintln!("[!] E2E-сообщение не в UTF-8 — отброшено"),
@@ -691,6 +694,21 @@ fn session_reader(
         }
     }
     Ok(SessionEnd::Closed)
+}
+
+/// Сохраняет входящее сообщение в хранилище (если оно открыто).
+/// peer = автор сообщения (для E2E — реальный отправитель из подписи).
+fn store_incoming(from: u64, id: u128, text: &str) {
+    if let Some(storage) = store::storage() {
+        let _ = storage.append(
+            id,
+            from,
+            from,
+            rize_storage::Direction::In,
+            rize_storage::MsgStatus::Received,
+            text,
+        );
+    }
 }
 
 /// Интервал keepalive по возрасту сессии: свежие сессии пингуются

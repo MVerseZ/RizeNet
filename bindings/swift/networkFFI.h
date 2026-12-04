@@ -284,6 +284,11 @@ uint64_t uniffi_network_fn_constructor_node_new(RustBuffer config, RustCallStatu
 RustBuffer uniffi_network_fn_method_node_connected_peers(uint64_t ptr, RustCallStatus *_Nonnull out_status
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_NETWORK_FN_METHOD_NODE_HISTORY
+#define UNIFFI_FFIDEF_UNIFFI_NETWORK_FN_METHOD_NODE_HISTORY
+RustBuffer uniffi_network_fn_method_node_history(uint64_t ptr, uint64_t peer, uint32_t limit, RustCallStatus *_Nonnull out_status
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_NETWORK_FN_METHOD_NODE_IS_RUNNING
 #define UNIFFI_FFIDEF_UNIFFI_NETWORK_FN_METHOD_NODE_IS_RUNNING
 int8_t uniffi_network_fn_method_node_is_running(uint64_t ptr, RustCallStatus *_Nonnull out_status
@@ -297,6 +302,11 @@ void uniffi_network_fn_method_node_network_changed(uint64_t ptr, RustCallStatus 
 #ifndef UNIFFI_FFIDEF_UNIFFI_NETWORK_FN_METHOD_NODE_NODE_ID
 #define UNIFFI_FFIDEF_UNIFFI_NETWORK_FN_METHOD_NODE_NODE_ID
 uint64_t uniffi_network_fn_method_node_node_id(uint64_t ptr, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_NETWORK_FN_METHOD_NODE_PENDING_OUTBOX
+#define UNIFFI_FFIDEF_UNIFFI_NETWORK_FN_METHOD_NODE_PENDING_OUTBOX
+RustBuffer uniffi_network_fn_method_node_pending_outbox(uint64_t ptr, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_NETWORK_FN_METHOD_NODE_SEND_MESSAGE
@@ -590,6 +600,12 @@ uint16_t uniffi_network_checksum_method_node_connected_peers(void
     
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_NETWORK_CHECKSUM_METHOD_NODE_HISTORY
+#define UNIFFI_FFIDEF_UNIFFI_NETWORK_CHECKSUM_METHOD_NODE_HISTORY
+uint16_t uniffi_network_checksum_method_node_history(void
+    
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_NETWORK_CHECKSUM_METHOD_NODE_IS_RUNNING
 #define UNIFFI_FFIDEF_UNIFFI_NETWORK_CHECKSUM_METHOD_NODE_IS_RUNNING
 uint16_t uniffi_network_checksum_method_node_is_running(void
@@ -605,6 +621,12 @@ uint16_t uniffi_network_checksum_method_node_network_changed(void
 #ifndef UNIFFI_FFIDEF_UNIFFI_NETWORK_CHECKSUM_METHOD_NODE_NODE_ID
 #define UNIFFI_FFIDEF_UNIFFI_NETWORK_CHECKSUM_METHOD_NODE_NODE_ID
 uint16_t uniffi_network_checksum_method_node_node_id(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_NETWORK_CHECKSUM_METHOD_NODE_PENDING_OUTBOX
+#define UNIFFI_FFIDEF_UNIFFI_NETWORK_CHECKSUM_METHOD_NODE_PENDING_OUTBOX
+uint16_t uniffi_network_checksum_method_node_pending_outbox(void
     
 );
 #endif

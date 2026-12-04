@@ -53,6 +53,9 @@ fn main() -> io::Result<()> {
         seeds: parse_peers(),
         // -secure: принимать только шифрованные сессии
         require_encryption: std::env::args().any(|a| a == "-secure"),
+        // -storage <папка>: зашифрованное хранилище сообщений
+        // (по умолчанию ./storage; -storage "" — выключить)
+        storage_dir: flag_value("-storage").unwrap_or_else(|| "storage".to_string()),
     };
 
     // постоянная идентичность из файла ключа (-key, по умолчанию node.key);

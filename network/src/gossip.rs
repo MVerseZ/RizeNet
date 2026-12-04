@@ -12,6 +12,7 @@ use rize_core::peers::{self, PeerState};
 
 use crate::CONNECT_TIMEOUT;
 use crate::keystore::ensure_node_identity;
+use crate::messages::flush_outbox;
 use crate::registry::shutdown_all_sessions;
 use crate::session::{SessionEnd, run_session};
 
@@ -53,6 +54,9 @@ pub fn gossip_loop(
 ) {
     ensure_node_identity(&identity);
     while !stop.load(Ordering::Relaxed) {
+        // очередь исходящих: доотправляем то, что не ушло раньше
+        flush_outbox();
+
         let free_slots = peers::with_peers(|t| MAX_OUTBOUND.saturating_sub(t.outbound_count()));
         if free_slots > 0 {
             let candidates = peers::with_peers(|t| t.candidates());

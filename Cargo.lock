@@ -632,6 +632,7 @@ version = "0.1.0"
 dependencies = [
  "rize-core",
  "rize-security",
+ "rize-storage",
  "serde",
  "serde_json",
  "uniffi",
@@ -851,6 +852,13 @@ version = "0.1.0"
 dependencies = [
  "qux-pqc",
  "sha2",
+]
+
+[[package]]
+name = "rize-storage"
+version = "0.1.0"
+dependencies = [
+ "rize-security",
 ]
 
 [[package]]

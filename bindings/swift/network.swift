@@ -622,6 +622,12 @@ public protocol NodeProtocol: AnyObject, Sendable {
      */
     func connectedPeers()  -> [PeerInfo]
     
+    /**
+     * История чата с пиром: последние `limit` сообщений по возрастанию
+     * времени. Пусто, если хранилище выключено (storage_dir не задан).
+     */
+    func history(peer: UInt64, limit: UInt32)  -> [MessageDto]
+    
     func isRunning()  -> Bool
     
     /**
@@ -632,6 +638,11 @@ public protocol NodeProtocol: AnyObject, Sendable {
     func networkChanged() 
     
     func nodeId()  -> UInt64
+    
+    /**
+     * Очередь исходящих, ожидающих доставки.
+     */
+    func pendingOutbox()  -> [MessageDto]
     
     /**
      * Отправляет текстовое сообщение пиру с node_id `to`.
@@ -758,6 +769,21 @@ open func connectedPeers() -> [PeerInfo]  {
 })
 }
     
+    /**
+     * История чата с пиром: последние `limit` сообщений по возрастанию
+     * времени. Пусто, если хранилище выключено (storage_dir не задан).
+     */
+open func history(peer: UInt64, limit: UInt32) -> [MessageDto]  {
+    return try!  FfiConverterSequenceTypeMessageDto.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_network_fn_method_node_history(
+            self.uniffiCloneHandle(),
+        FfiConverterUInt64.lower(peer),
+        FfiConverterUInt32.lower(limit),uniffiCallStatus
+    )
+})
+}
+    
 open func isRunning() -> Bool  {
     return try!  FfiConverterBool.lift(try! rustCall() {
         uniffiCallStatus in
@@ -784,6 +810,18 @@ open func nodeId() -> UInt64  {
     return try!  FfiConverterUInt64.lift(try! rustCall() {
         uniffiCallStatus in
     uniffi_network_fn_method_node_node_id(
+            self.uniffiCloneHandle(),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * Очередь исходящих, ожидающих доставки.
+     */
+open func pendingOutbox() -> [MessageDto]  {
+    return try!  FfiConverterSequenceTypeMessageDto.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_network_fn_method_node_pending_outbox(
             self.uniffiCloneHandle(),uniffiCallStatus
     )
 })
@@ -895,6 +933,130 @@ public func FfiConverterTypeNode_lift(_ handle: UInt64) throws -> Node {
 
 
 /**
+ * Сообщение из истории хранилища (FFI-форма: id — hex-строка,
+ * статус — строка "pending"/"delivered"/"received").
+ */
+public struct MessageDto: Equatable, Hashable {
+    /**
+     * порядковый номер в журнале (курсор пагинации)
+     */
+    public var seq: UInt64
+    /**
+     * UNIX-time записи
+     */
+    public var ts: UInt64
+    /**
+     * id сообщения в hex
+     */
+    public var id: String
+    /**
+     * собеседник (node_id пира)
+     */
+    public var peer: UInt64
+    /**
+     * автор сообщения
+     */
+    public var from: UInt64
+    /**
+     * true — исходящее
+     */
+    public var outgoing: Bool
+    /**
+     * "pending" | "delivered" | "received"
+     */
+    public var status: String
+    public var text: String
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(
+        /**
+         * порядковый номер в журнале (курсор пагинации)
+         */seq: UInt64, 
+        /**
+         * UNIX-time записи
+         */ts: UInt64, 
+        /**
+         * id сообщения в hex
+         */id: String, 
+        /**
+         * собеседник (node_id пира)
+         */peer: UInt64, 
+        /**
+         * автор сообщения
+         */from: UInt64, 
+        /**
+         * true — исходящее
+         */outgoing: Bool, 
+        /**
+         * "pending" | "delivered" | "received"
+         */status: String, text: String) {
+        self.seq = seq
+        self.ts = ts
+        self.id = id
+        self.peer = peer
+        self.from = from
+        self.outgoing = outgoing
+        self.status = status
+        self.text = text
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension MessageDto: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeMessageDto: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> MessageDto {
+        return
+            try MessageDto(
+                seq: FfiConverterUInt64.read(from: &buf), 
+                ts: FfiConverterUInt64.read(from: &buf), 
+                id: FfiConverterString.read(from: &buf), 
+                peer: FfiConverterUInt64.read(from: &buf), 
+                from: FfiConverterUInt64.read(from: &buf), 
+                outgoing: FfiConverterBool.read(from: &buf), 
+                status: FfiConverterString.read(from: &buf), 
+                text: FfiConverterString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: MessageDto, into buf: inout [UInt8]) {
+        FfiConverterUInt64.write(value.seq, into: &buf)
+        FfiConverterUInt64.write(value.ts, into: &buf)
+        FfiConverterString.write(value.id, into: &buf)
+        FfiConverterUInt64.write(value.peer, into: &buf)
+        FfiConverterUInt64.write(value.from, into: &buf)
+        FfiConverterBool.write(value.outgoing, into: &buf)
+        FfiConverterString.write(value.status, into: &buf)
+        FfiConverterString.write(value.text, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMessageDto_lift(_ buf: RustBuffer) throws -> MessageDto {
+    return try FfiConverterTypeMessageDto.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeMessageDto_lower(_ value: MessageDto) -> RustBuffer {
+    return FfiConverterTypeMessageDto.lower(value)
+}
+
+
+/**
  * Конфигурация узла. Адреса — строки `"ip:port"`.
  */
 public struct NodeConfig: Equatable, Hashable {
@@ -919,6 +1081,11 @@ public struct NodeConfig: Equatable, Hashable {
      * в handshake отклоняются (защита от downgrade-атаки)
      */
     public var requireEncryption: Bool
+    /**
+     * папка зашифрованного хранилища сообщений; пустая строка —
+     * хранилище выключено
+     */
+    public var storageDir: String
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
@@ -938,12 +1105,17 @@ public struct NodeConfig: Equatable, Hashable {
         /**
          * политика «только шифрованные сессии»: пиры без KEM-ключа
          * в handshake отклоняются (защита от downgrade-атаки)
-         */requireEncryption: Bool) {
+         */requireEncryption: Bool, 
+        /**
+         * папка зашифрованного хранилища сообщений; пустая строка —
+         * хранилище выключено
+         */storageDir: String) {
         self.chainId = chainId
         self.listenAddr = listenAddr
         self.httpAddr = httpAddr
         self.seeds = seeds
         self.requireEncryption = requireEncryption
+        self.storageDir = storageDir
     }
 
     
@@ -966,7 +1138,8 @@ public struct FfiConverterTypeNodeConfig: FfiConverterRustBuffer {
                 listenAddr: FfiConverterString.read(from: &buf), 
                 httpAddr: FfiConverterString.read(from: &buf), 
                 seeds: FfiConverterSequenceString.read(from: &buf), 
-                requireEncryption: FfiConverterBool.read(from: &buf)
+                requireEncryption: FfiConverterBool.read(from: &buf), 
+                storageDir: FfiConverterString.read(from: &buf)
         )
     }
 
@@ -976,6 +1149,7 @@ public struct FfiConverterTypeNodeConfig: FfiConverterRustBuffer {
         FfiConverterString.write(value.httpAddr, into: &buf)
         FfiConverterSequenceString.write(value.seeds, into: &buf)
         FfiConverterBool.write(value.requireEncryption, into: &buf)
+        FfiConverterString.write(value.storageDir, into: &buf)
     }
 }
 
@@ -1106,6 +1280,11 @@ enum NodeError: Swift.Error, Equatable, Hashable, Foundation.LocalizedError {
      */
     case KeyFile(String
     )
+    /**
+     * не удалось открыть хранилище сообщений
+     */
+    case Storage(String
+    )
 
     
 
@@ -1142,6 +1321,9 @@ public struct FfiConverterTypeNodeError: FfiConverterRustBuffer {
         case 3: return .KeyFile(
             try FfiConverterString.read(from: &buf)
             )
+        case 4: return .Storage(
+            try FfiConverterString.read(from: &buf)
+            )
 
          default: throw UniffiInternalError.unexpectedEnumCase
         }
@@ -1165,6 +1347,11 @@ public struct FfiConverterTypeNodeError: FfiConverterRustBuffer {
         
         case let .KeyFile(v1):
             writeInt(&buf, Int32(3))
+            FfiConverterString.write(v1, into: &buf)
+            
+        
+        case let .Storage(v1):
+            writeInt(&buf, Int32(4))
             FfiConverterString.write(v1, into: &buf)
             
         }
@@ -1546,6 +1733,31 @@ fileprivate struct FfiConverterSequenceString: FfiConverterRustBuffer {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterSequenceTypeMessageDto: FfiConverterRustBuffer {
+    typealias SwiftType = [MessageDto]
+
+    public static func write(_ value: [MessageDto], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeMessageDto.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [MessageDto] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [MessageDto]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeMessageDto.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterSequenceTypePeerInfo: FfiConverterRustBuffer {
     typealias SwiftType = [PeerInfo]
 
@@ -1583,7 +1795,10 @@ private let initializationResult: InitializationResult = {
     if bindings_contract_version != scaffolding_contract_version {
         return InitializationResult.contractVersionMismatch
     }
-    if (uniffi_network_checksum_method_node_connected_peers() != 7882) {
+    if (uniffi_network_checksum_method_node_connected_peers() != 49082) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_network_checksum_method_node_history() != 26690) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_network_checksum_method_node_is_running() != 53803) {
@@ -1593,6 +1808,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_network_checksum_method_node_node_id() != 44334) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_network_checksum_method_node_pending_outbox() != 40128) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_network_checksum_method_node_send_message() != 9287) {

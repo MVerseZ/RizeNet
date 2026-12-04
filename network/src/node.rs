@@ -27,6 +27,9 @@ pub struct NodeConfig {
     /// политика «только шифрованные сессии»: пиры без KEM-ключа
     /// в handshake отклоняются (защита от downgrade-атаки)
     pub require_encryption: bool,
+    /// папка зашифрованного хранилища сообщений; пустая строка —
+    /// хранилище выключено
+    pub storage_dir: String,
 }
 
 /// Ошибка запуска узла.
@@ -38,6 +41,8 @@ pub enum NodeError {
     InvalidConfig(String),
     /// не удалось загрузить/создать файл ключа
     KeyFile(String),
+    /// не удалось открыть хранилище сообщений
+    Storage(String),
 }
 
 impl std::fmt::Display for NodeError {
@@ -46,11 +51,51 @@ impl std::fmt::Display for NodeError {
             NodeError::AlreadyRunning => write!(f, "узел уже запущен"),
             NodeError::InvalidConfig(addr) => write!(f, "некорректный адрес: {addr}"),
             NodeError::KeyFile(e) => write!(f, "файл ключа: {e}"),
+            NodeError::Storage(e) => write!(f, "хранилище: {e}"),
         }
     }
 }
 
 impl std::error::Error for NodeError {}
+
+/// Сообщение из истории хранилища (FFI-форма: id — hex-строка,
+/// статус — строка "pending"/"delivered"/"received").
+#[derive(Clone, Debug, uniffi::Record)]
+pub struct MessageDto {
+    /// порядковый номер в журнале (курсор пагинации)
+    pub seq: u64,
+    /// UNIX-time записи
+    pub ts: u64,
+    /// id сообщения в hex
+    pub id: String,
+    /// собеседник (node_id пира)
+    pub peer: u64,
+    /// автор сообщения
+    pub from: u64,
+    /// true — исходящее
+    pub outgoing: bool,
+    /// "pending" | "delivered" | "received"
+    pub status: String,
+    pub text: String,
+}
+
+fn to_dto(rec: &rize_storage::MessageRecord) -> MessageDto {
+    MessageDto {
+        seq: rec.seq,
+        ts: rec.ts,
+        id: format!("{:032x}", rec.id),
+        peer: rec.peer,
+        from: rec.from,
+        outgoing: rec.direction == rize_storage::Direction::Out,
+        status: match rec.status {
+            rize_storage::MsgStatus::Pending => "pending",
+            rize_storage::MsgStatus::Delivered => "delivered",
+            rize_storage::MsgStatus::Received => "received",
+        }
+        .to_string(),
+        text: rec.text.clone(),
+    }
+}
 
 /// Узел сети. `start` поднимает P2P listener, gossip-цикл и HTTP API
 /// в отдельных потоках; `stop` закрывает все сессии и ждёт завершения.
@@ -117,6 +162,26 @@ impl Node {
         crate::connected_peers()
     }
 
+    /// История чата с пиром: последние `limit` сообщений по возрастанию
+    /// времени. Пусто, если хранилище выключено (storage_dir не задан).
+    pub fn history(&self, peer: u64, limit: u32) -> Vec<MessageDto> {
+        crate::store::storage()
+            .map(|st| {
+                st.history(peer, limit as usize, None)
+                    .iter()
+                    .map(to_dto)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Очередь исходящих, ожидающих доставки.
+    pub fn pending_outbox(&self) -> Vec<MessageDto> {
+        crate::store::storage()
+            .map(|st| st.pending().iter().map(to_dto).collect())
+            .unwrap_or_default()
+    }
+
     /// Поднимает потоки узла. Глобальное состояние (chain_id, таблица
     /// пиров) инициализируется при первом запуске в процессе; повторный
     /// start после stop поднимает потоки заново на том же состоянии
@@ -146,6 +211,15 @@ impl Node {
         self.stop.store(false, Ordering::Relaxed);
         let node_id = self.identity.node_id();
         crate::set_require_encryption(self.config.require_encryption);
+
+        // зашифрованное хранилище сообщений (если задано в конфиге)
+        if !self.config.storage_dir.is_empty() {
+            crate::store::open(
+                std::path::Path::new(&self.config.storage_dir),
+                &self.identity,
+            )
+            .map_err(|e| NodeError::Storage(e.to_string()))?;
+        }
 
         let stop = Arc::clone(&self.stop);
         let identity = Arc::clone(&self.identity);

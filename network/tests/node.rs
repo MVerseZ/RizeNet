@@ -95,6 +95,7 @@ fn start_node() -> (
             http_addr: http_addr.to_string(),
             seeds: vec![],
             require_encryption: false,
+            storage_dir: String::new(),
         });
         let (tx, rx) = mpsc::channel();
         node.set_listener(Box::new(move |event: NodeEvent| {

@@ -9,4 +9,4 @@ rize-security = { path = "security" }
 network = { path = "network" }
 
 [workspace]
-members = ["core", "network", "security"]
+members = ["core", "network", "security", "storage"]
