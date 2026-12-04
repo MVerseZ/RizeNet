@@ -755,17 +755,27 @@ internal object IntegrityCheckingUniffiLib {
     }
 
     internal fun ensureInitialized() = Unit
+    external fun uniffi_network_checksum_method_node_add_contact(
+    ): Int
     external fun uniffi_network_checksum_method_node_connected_peers(
+    ): Int
+    external fun uniffi_network_checksum_method_node_contacts(
     ): Int
     external fun uniffi_network_checksum_method_node_history(
     ): Int
     external fun uniffi_network_checksum_method_node_is_running(
+    ): Int
+    external fun uniffi_network_checksum_method_node_mark_verified(
     ): Int
     external fun uniffi_network_checksum_method_node_network_changed(
     ): Int
     external fun uniffi_network_checksum_method_node_node_id(
     ): Int
     external fun uniffi_network_checksum_method_node_pending_outbox(
+    ): Int
+    external fun uniffi_network_checksum_method_node_remove_contact(
+    ): Int
+    external fun uniffi_network_checksum_method_node_safety_number(
     ): Int
     external fun uniffi_network_checksum_method_node_send_message(
     ): Int
@@ -811,17 +821,27 @@ internal object UniffiLib {
     ): Long
     external fun uniffi_network_fn_constructor_node_new(`config`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Long
+    external fun uniffi_network_fn_method_node_add_contact(`ptr`: Long,`nodeId`: Long,`name`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
     external fun uniffi_network_fn_method_node_connected_peers(`ptr`: Long,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
+    external fun uniffi_network_fn_method_node_contacts(`ptr`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
     external fun uniffi_network_fn_method_node_history(`ptr`: Long,`peer`: Long,`limit`: Int,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
     external fun uniffi_network_fn_method_node_is_running(`ptr`: Long,uniffi_out_err: Pointer, 
+    ): Byte
+    external fun uniffi_network_fn_method_node_mark_verified(`ptr`: Long,`nodeId`: Long,uniffi_out_err: Pointer, 
     ): Byte
     external fun uniffi_network_fn_method_node_network_changed(`ptr`: Long,uniffi_out_err: Pointer, 
     ): Unit
     external fun uniffi_network_fn_method_node_node_id(`ptr`: Long,uniffi_out_err: Pointer, 
     ): Long
     external fun uniffi_network_fn_method_node_pending_outbox(`ptr`: Long,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
+    external fun uniffi_network_fn_method_node_remove_contact(`ptr`: Long,`nodeId`: Long,uniffi_out_err: Pointer, 
+    ): Byte
+    external fun uniffi_network_fn_method_node_safety_number(`ptr`: Long,`nodeId`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
     external fun uniffi_network_fn_method_node_send_message(`ptr`: Long,`to`: Long,`text`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Int
@@ -952,13 +972,22 @@ private fun uniffiCheckContractApiVersion(lib: IntegrityCheckingUniffiLib) {
 }
 @Suppress("UNUSED_PARAMETER")
 private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
+    if ((lib.uniffi_network_checksum_method_node_add_contact() and 0xFFFF) != 43690) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if ((lib.uniffi_network_checksum_method_node_connected_peers() and 0xFFFF) != 49082) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_network_checksum_method_node_contacts() and 0xFFFF) != 38436) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_network_checksum_method_node_history() and 0xFFFF) != 26690) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_network_checksum_method_node_is_running() and 0xFFFF) != 53803) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_network_checksum_method_node_mark_verified() and 0xFFFF) != 35553) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_network_checksum_method_node_network_changed() and 0xFFFF) != 13539) {
@@ -968,6 +997,12 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_network_checksum_method_node_pending_outbox() and 0xFFFF) != 40128) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_network_checksum_method_node_remove_contact() and 0xFFFF) != 31340) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_network_checksum_method_node_safety_number() and 0xFFFF) != 57011) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_network_checksum_method_node_send_message() and 0xFFFF) != 9287) {
@@ -1435,9 +1470,19 @@ public object FfiConverterString: FfiConverter<String, RustBuffer.ByValue> {
 public interface NodeInterface {
     
     /**
+     * Добавляет/обновляет контакт. Ошибка, если хранилище выключено.
+     */
+    fun `addContact`(`nodeId`: kotlin.ULong, `name`: kotlin.String): ContactDto
+    
+    /**
      * Список активных соединений узла.
      */
     fun `connectedPeers`(): List<PeerInfo>
+    
+    /**
+     * Все контакты, по имени.
+     */
+    fun `contacts`(): List<ContactDto>
     
     /**
      * История чата с пиром: последние `limit` сообщений по возрастанию
@@ -1446,6 +1491,12 @@ public interface NodeInterface {
     fun `history`(`peer`: kotlin.ULong, `limit`: kotlin.UInt): List<MessageDto>
     
     fun `isRunning`(): kotlin.Boolean
+    
+    /**
+     * Отмечает контакт верифицированным (safety number сверен).
+     * false — контакта нет.
+     */
+    fun `markVerified`(`nodeId`: kotlin.ULong): kotlin.Boolean
     
     /**
      * Смена сети (Wi-Fi <-> LTE, пробуждение из сна): рвёт мёртвые
@@ -1460,6 +1511,18 @@ public interface NodeInterface {
      * Очередь исходящих, ожидающих доставки.
      */
     fun `pendingOutbox`(): List<MessageDto>
+    
+    /**
+     * Удаляет контакт. true — контакт был.
+     */
+    fun `removeContact`(`nodeId`: kotlin.ULong): kotlin.Boolean
+    
+    /**
+     * Safety number пира для сверки: 6 групп цифр из его DSA-ключа.
+     * None — ключ ещё неизвестен (пир ни разу не проходил полный
+     * handshake с этим узлом).
+     */
+    fun `safetyNumber`(`nodeId`: kotlin.ULong): kotlin.String?
     
     /**
      * Отправляет текстовое сообщение пиру с node_id `to`.
@@ -1617,12 +1680,47 @@ open class Node: Disposable, AutoCloseable, NodeInterface
 
     
     /**
+     * Добавляет/обновляет контакт. Ошибка, если хранилище выключено.
+     */
+    @Throws(NodeException::class)override fun `addContact`(`nodeId`: kotlin.ULong, `name`: kotlin.String): ContactDto {
+            return FfiConverterTypeContactDto.lift(
+    callWithHandle {
+    uniffiRustCallWithError(NodeException) { _status ->
+    UniffiLib.uniffi_network_fn_method_node_add_contact(
+        it,
+        
+        FfiConverterULong.lower(`nodeId`),
+        FfiConverterString.lower(`name`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
      * Список активных соединений узла.
      */override fun `connectedPeers`(): List<PeerInfo> {
             return FfiConverterSequenceTypePeerInfo.lift(
     callWithHandle {
     uniffiRustCall() { _status ->
     UniffiLib.uniffi_network_fn_method_node_connected_peers(
+        it,
+        _status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Все контакты, по имени.
+     */override fun `contacts`(): List<ContactDto> {
+            return FfiConverterSequenceTypeContactDto.lift(
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_network_fn_method_node_contacts(
         it,
         _status)
 }
@@ -1657,6 +1755,24 @@ open class Node: Disposable, AutoCloseable, NodeInterface
     UniffiLib.uniffi_network_fn_method_node_is_running(
         it,
         _status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Отмечает контакт верифицированным (safety number сверен).
+     * false — контакта нет.
+     */override fun `markVerified`(`nodeId`: kotlin.ULong): kotlin.Boolean {
+            return FfiConverterBoolean.lift(
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_network_fn_method_node_mark_verified(
+        it,
+        
+        FfiConverterULong.lower(`nodeId`),_status)
 }
     }
     )
@@ -1703,6 +1819,42 @@ open class Node: Disposable, AutoCloseable, NodeInterface
     UniffiLib.uniffi_network_fn_method_node_pending_outbox(
         it,
         _status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Удаляет контакт. true — контакт был.
+     */override fun `removeContact`(`nodeId`: kotlin.ULong): kotlin.Boolean {
+            return FfiConverterBoolean.lift(
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_network_fn_method_node_remove_contact(
+        it,
+        
+        FfiConverterULong.lower(`nodeId`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Safety number пира для сверки: 6 групп цифр из его DSA-ключа.
+     * None — ключ ещё неизвестен (пир ни разу не проходил полный
+     * handshake с этим узлом).
+     */override fun `safetyNumber`(`nodeId`: kotlin.ULong): kotlin.String? {
+            return FfiConverterOptionalString.lift(
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_network_fn_method_node_safety_number(
+        it,
+        
+        FfiConverterULong.lower(`nodeId`),_status)
 }
     }
     )
@@ -1834,6 +1986,69 @@ public object FfiConverterTypeNode: FfiConverter<Node, Long> {
 
     override fun write(value: Node, buf: ByteBuffer) {
         buf.putLong(lower(value))
+    }
+}
+
+
+
+/**
+ * Контакт адресной книги (FFI-форма).
+ */
+data class ContactDto (
+    /**
+     * node_id пира
+     */
+    var `nodeId`: kotlin.ULong
+    , 
+    /**
+     * человеческое имя
+     */
+    var `name`: kotlin.String
+    , 
+    /**
+     * safety number сверен лично/голосом
+     */
+    var `verified`: kotlin.Boolean
+    , 
+    /**
+     * когда добавлен/обновлён (UNIX-time)
+     */
+    var `ts`: kotlin.ULong
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeContactDto: FfiConverterRustBuffer<ContactDto> {
+    override fun read(buf: ByteBuffer): ContactDto {
+        return ContactDto(
+            FfiConverterULong.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterULong.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: ContactDto) = (
+            FfiConverterULong.allocationSize(value.`nodeId`) +
+            FfiConverterString.allocationSize(value.`name`) +
+            FfiConverterBoolean.allocationSize(value.`verified`) +
+            FfiConverterULong.allocationSize(value.`ts`)
+    )
+
+    override fun write(value: ContactDto, buf: ByteBuffer) {
+            FfiConverterULong.write(value.`nodeId`, buf)
+            FfiConverterString.write(value.`name`, buf)
+            FfiConverterBoolean.write(value.`verified`, buf)
+            FfiConverterULong.write(value.`ts`, buf)
     }
 }
 
@@ -2610,6 +2825,38 @@ public object FfiConverterTypeNodeEventListener: FfiConverterCallbackInterface<N
 /**
  * @suppress
  */
+public object FfiConverterOptionalString: FfiConverterRustBuffer<kotlin.String?> {
+    override fun read(buf: ByteBuffer): kotlin.String? {
+        if (buf.get().toInt() == 0) {
+            return null
+        }
+        return FfiConverterString.read(buf)
+    }
+
+    override fun allocationSize(value: kotlin.String?): ULong {
+        if (value == null) {
+            return 1UL
+        } else {
+            return 1UL + FfiConverterString.allocationSize(value)
+        }
+    }
+
+    override fun write(value: kotlin.String?, buf: ByteBuffer) {
+        if (value == null) {
+            buf.put(0)
+        } else {
+            buf.put(1)
+            FfiConverterString.write(value, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
 public object FfiConverterSequenceString: FfiConverterRustBuffer<List<kotlin.String>> {
     override fun read(buf: ByteBuffer): List<kotlin.String> {
         val len = buf.getInt()
@@ -2628,6 +2875,34 @@ public object FfiConverterSequenceString: FfiConverterRustBuffer<List<kotlin.Str
         buf.putInt(value.size)
         value.iterator().forEach {
             FfiConverterString.write(it, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterSequenceTypeContactDto: FfiConverterRustBuffer<List<ContactDto>> {
+    override fun read(buf: ByteBuffer): List<ContactDto> {
+        val len = buf.getInt()
+        return List<ContactDto>(len) {
+            FfiConverterTypeContactDto.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<ContactDto>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypeContactDto.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<ContactDto>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypeContactDto.write(it, buf)
         }
     }
 }

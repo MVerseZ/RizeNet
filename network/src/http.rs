@@ -213,6 +213,89 @@ fn rpc_dispatch(body: &[u8]) -> String {
             })
             .to_string()
         }
+        Some(method) if method == "addContact" => {
+            // params: {"peer": <node_id u64>, "name": "<имя>"}
+            let peer = request.params.get("peer").and_then(Value::as_u64);
+            let name = request.params.get("name").and_then(Value::as_str);
+            match (peer, name) {
+                (Some(peer), Some(name)) => match crate::store::contacts() {
+                    Some(contacts) => {
+                        let verified = contacts.get(peer).is_some_and(|c| c.verified);
+                        match contacts.upsert(peer, name, verified) {
+                            Ok(c) => json!({
+                                "jsonrpc": "2.0", "id": id,
+                                "result": contact_json(&c),
+                            })
+                            .to_string(),
+                            Err(e) => rpc_error(id, -32000, &format!("storage error: {e}")),
+                        }
+                    }
+                    None => rpc_error(id, -32000, "хранилище выключено (storage_dir не задан)"),
+                },
+                _ => rpc_error(
+                    id,
+                    -32602,
+                    "Invalid params: нужны peer (u64) и name (string)",
+                ),
+            }
+        }
+        Some(method) if method == "removeContact" => {
+            match request.params.get("peer").and_then(Value::as_u64) {
+                Some(peer) => {
+                    let removed = crate::store::contacts()
+                        .and_then(|c| c.remove(peer).ok())
+                        .unwrap_or(false);
+                    json!({
+                        "jsonrpc": "2.0", "id": id,
+                        "result": {"removed": removed},
+                    })
+                    .to_string()
+                }
+                None => rpc_error(id, -32602, "Invalid params: нужен peer (u64)"),
+            }
+        }
+        Some(method) if method == "getContacts" => {
+            let list: Vec<Value> = crate::store::contacts()
+                .map(|c| c.list().iter().map(contact_json).collect())
+                .unwrap_or_default();
+            json!({
+                "jsonrpc": "2.0", "id": id,
+                "result": {"count": list.len(), "contacts": list},
+            })
+            .to_string()
+        }
+        Some(method) if method == "markVerified" => {
+            match request.params.get("peer").and_then(Value::as_u64) {
+                Some(peer) => {
+                    let marked = crate::store::contacts()
+                        .and_then(|c| c.mark_verified(peer).ok())
+                        .unwrap_or(false);
+                    json!({
+                        "jsonrpc": "2.0", "id": id,
+                        "result": {"marked": marked},
+                    })
+                    .to_string()
+                }
+                None => rpc_error(id, -32602, "Invalid params: нужен peer (u64)"),
+            }
+        }
+        Some(method) if method == "getSafetyNumber" => {
+            match request.params.get("peer").and_then(Value::as_u64) {
+                Some(peer) => match crate::keystore::cached_key(peer) {
+                    Some(keys) => json!({
+                        "jsonrpc": "2.0", "id": id,
+                        "result": {"safety_number": rize_contacts::safety_number(&keys.dsa)},
+                    })
+                    .to_string(),
+                    None => rpc_error(
+                        id,
+                        -32001,
+                        "ключ пира неизвестен: не было полного handshake с этим узлом",
+                    ),
+                },
+                None => rpc_error(id, -32602, "Invalid params: нужен peer (u64)"),
+            }
+        }
         Some(method) if method == "punchPeer" => {
             // params: {"to": <node_id u64>} — инициировать hole punching
             match request.params.get("to").and_then(Value::as_u64) {
@@ -267,6 +350,16 @@ fn rpc_error(id: Value, code: i64, message: &str) -> String {
         "error": {"code": code, "message": message},
     })
     .to_string()
+}
+
+/// JSON-представление контакта для RPC.
+fn contact_json(c: &rize_contacts::Contact) -> Value {
+    json!({
+        "peer": c.node_id,
+        "name": c.name,
+        "verified": c.verified,
+        "ts": c.ts,
+    })
 }
 
 /// JSON-представление записи истории для RPC.

@@ -630,6 +630,7 @@ checksum = "68354c5c6bd36d73ff3feceb05efa59b6acb7626617f4962be322a825e61f79a"
 name = "network"
 version = "0.1.0"
 dependencies = [
+ "rize-contacts",
  "rize-core",
  "rize-security",
  "rize-storage",
@@ -840,6 +841,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "76afc826de14238e6e8c374ddcc1fa19e374fd8dd986b0d2af0d02377261d83c"
 dependencies = [
  "getrandom 0.3.4",
+]
+
+[[package]]
+name = "rize-contacts"
+version = "0.1.0"
+dependencies = [
+ "rize-security",
+ "sha2",
 ]
 
 [[package]]

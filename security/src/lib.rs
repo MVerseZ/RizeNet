@@ -154,6 +154,12 @@ impl Identity {
     pub fn storage_cipher(&self) -> SessionCipher {
         SessionCipher::from_secret_ctx(&self.secret_key, "rizenet-storage-v1")
     }
+
+    /// Шифр адресной книги контактов (свой контекст HKDF —
+    /// записи контактов и сообщений криптографически разделены).
+    pub fn contacts_cipher(&self) -> SessionCipher {
+        SessionCipher::from_secret_ctx(&self.secret_key, "rizenet-contacts-v1")
+    }
 }
 
 /// Шифрует E2E-сообщение получателю по его долгоживущему KEM-ключу.

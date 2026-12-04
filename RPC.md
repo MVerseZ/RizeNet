@@ -116,6 +116,36 @@ curl -s -X POST http://127.0.0.1:8081/ -d '{"jsonrpc":"2.0","id":1,"method":"get
 
 **Params:** нет. **Result:** `{"count": N, "pending": [...]}`.
 
+### `addContact` / `removeContact` / `getContacts` / `markVerified`
+
+Адресная книга узла (требуется `-storage`). Контакт = node_id + имя +
+статус верификации (safety number сверен лично).
+
+```bash
+# добавить/обновить (статус верификации при обновлении имени сохраняется)
+curl -s -X POST http://127.0.0.1:8081/ -d '{"jsonrpc":"2.0","id":1,"method":"addContact","params":{"peer":3515295252366414876,"name":"Алиса"}}'
+# список (по имени)
+curl -s -X POST http://127.0.0.1:8081/ -d '{"jsonrpc":"2.0","id":1,"method":"getContacts"}'
+# отметить верифицированным
+curl -s -X POST http://127.0.0.1:8081/ -d '{"jsonrpc":"2.0","id":1,"method":"markVerified","params":{"peer":3515295252366414876}}'
+# удалить
+curl -s -X POST http://127.0.0.1:8081/ -d '{"jsonrpc":"2.0","id":1,"method":"removeContact","params":{"peer":3515295252366414876}}'
+```
+
+Элемент контакта: `peer`, `name`, `verified`, `ts`.
+
+### `getSafetyNumber`
+
+Safety number пира — 6 групп по 5 цифр из его DSA-ключа. Одинаковый у
+обеих сторон, если ключи не подменены: сверьте голосом/лично и вызовите
+`markVerified`. Ошибка `-32001`, если ключ ещё неизвестен (не было
+полного handshake с этим узлом).
+
+```bash
+curl -s -X POST http://127.0.0.1:8081/ -d '{"jsonrpc":"2.0","id":1,"method":"getSafetyNumber","params":{"peer":3515295252366414876}}'
+# → {"result":{"safety_number":"12345 67890 12345 67890 12345 67890"}}
+```
+
 ### Прочие методы
 
 Любой другой `method` возвращает эхо-заглушку — удобно для проверки связи:

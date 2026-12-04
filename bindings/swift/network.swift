@@ -618,9 +618,19 @@ fileprivate struct FfiConverterString: FfiConverter {
 public protocol NodeProtocol: AnyObject, Sendable {
     
     /**
+     * Добавляет/обновляет контакт. Ошибка, если хранилище выключено.
+     */
+    func addContact(nodeId: UInt64, name: String) throws  -> ContactDto
+    
+    /**
      * Список активных соединений узла.
      */
     func connectedPeers()  -> [PeerInfo]
+    
+    /**
+     * Все контакты, по имени.
+     */
+    func contacts()  -> [ContactDto]
     
     /**
      * История чата с пиром: последние `limit` сообщений по возрастанию
@@ -629,6 +639,12 @@ public protocol NodeProtocol: AnyObject, Sendable {
     func history(peer: UInt64, limit: UInt32)  -> [MessageDto]
     
     func isRunning()  -> Bool
+    
+    /**
+     * Отмечает контакт верифицированным (safety number сверен).
+     * false — контакта нет.
+     */
+    func markVerified(nodeId: UInt64)  -> Bool
     
     /**
      * Смена сети (Wi-Fi <-> LTE, пробуждение из сна): рвёт мёртвые
@@ -643,6 +659,18 @@ public protocol NodeProtocol: AnyObject, Sendable {
      * Очередь исходящих, ожидающих доставки.
      */
     func pendingOutbox()  -> [MessageDto]
+    
+    /**
+     * Удаляет контакт. true — контакт был.
+     */
+    func removeContact(nodeId: UInt64)  -> Bool
+    
+    /**
+     * Safety number пира для сверки: 6 групп цифр из его DSA-ключа.
+     * None — ключ ещё неизвестен (пир ни разу не проходил полный
+     * handshake с этим узлом).
+     */
+    func safetyNumber(nodeId: UInt64)  -> String?
     
     /**
      * Отправляет текстовое сообщение пиру с node_id `to`.
@@ -758,12 +786,38 @@ public static func fromKeyFile(config: NodeConfig, keyPath: String)throws  -> No
 
     
     /**
+     * Добавляет/обновляет контакт. Ошибка, если хранилище выключено.
+     */
+open func addContact(nodeId: UInt64, name: String)throws  -> ContactDto  {
+    return try  FfiConverterTypeContactDto_lift(try rustCallWithError(FfiConverterTypeNodeError_lift) {
+        uniffiCallStatus in
+    uniffi_network_fn_method_node_add_contact(
+            self.uniffiCloneHandle(),
+        FfiConverterUInt64.lower(nodeId),
+        FfiConverterString.lower(name),uniffiCallStatus
+    )
+})
+}
+    
+    /**
      * Список активных соединений узла.
      */
 open func connectedPeers() -> [PeerInfo]  {
     return try!  FfiConverterSequenceTypePeerInfo.lift(try! rustCall() {
         uniffiCallStatus in
     uniffi_network_fn_method_node_connected_peers(
+            self.uniffiCloneHandle(),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * Все контакты, по имени.
+     */
+open func contacts() -> [ContactDto]  {
+    return try!  FfiConverterSequenceTypeContactDto.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_network_fn_method_node_contacts(
             self.uniffiCloneHandle(),uniffiCallStatus
     )
 })
@@ -789,6 +843,20 @@ open func isRunning() -> Bool  {
         uniffiCallStatus in
     uniffi_network_fn_method_node_is_running(
             self.uniffiCloneHandle(),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * Отмечает контакт верифицированным (safety number сверен).
+     * false — контакта нет.
+     */
+open func markVerified(nodeId: UInt64) -> Bool  {
+    return try!  FfiConverterBool.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_network_fn_method_node_mark_verified(
+            self.uniffiCloneHandle(),
+        FfiConverterUInt64.lower(nodeId),uniffiCallStatus
     )
 })
 }
@@ -823,6 +891,34 @@ open func pendingOutbox() -> [MessageDto]  {
         uniffiCallStatus in
     uniffi_network_fn_method_node_pending_outbox(
             self.uniffiCloneHandle(),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * Удаляет контакт. true — контакт был.
+     */
+open func removeContact(nodeId: UInt64) -> Bool  {
+    return try!  FfiConverterBool.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_network_fn_method_node_remove_contact(
+            self.uniffiCloneHandle(),
+        FfiConverterUInt64.lower(nodeId),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * Safety number пира для сверки: 6 групп цифр из его DSA-ключа.
+     * None — ключ ещё неизвестен (пир ни разу не проходил полный
+     * handshake с этим узлом).
+     */
+open func safetyNumber(nodeId: UInt64) -> String?  {
+    return try!  FfiConverterOptionString.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_network_fn_method_node_safety_number(
+            self.uniffiCloneHandle(),
+        FfiConverterUInt64.lower(nodeId),uniffiCallStatus
     )
 })
 }
@@ -930,6 +1026,95 @@ public func FfiConverterTypeNode_lift(_ handle: UInt64) throws -> Node {
 }
 
 
+
+
+/**
+ * Контакт адресной книги (FFI-форма).
+ */
+public struct ContactDto: Equatable, Hashable {
+    /**
+     * node_id пира
+     */
+    public var nodeId: UInt64
+    /**
+     * человеческое имя
+     */
+    public var name: String
+    /**
+     * safety number сверен лично/голосом
+     */
+    public var verified: Bool
+    /**
+     * когда добавлен/обновлён (UNIX-time)
+     */
+    public var ts: UInt64
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(
+        /**
+         * node_id пира
+         */nodeId: UInt64, 
+        /**
+         * человеческое имя
+         */name: String, 
+        /**
+         * safety number сверен лично/голосом
+         */verified: Bool, 
+        /**
+         * когда добавлен/обновлён (UNIX-time)
+         */ts: UInt64) {
+        self.nodeId = nodeId
+        self.name = name
+        self.verified = verified
+        self.ts = ts
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension ContactDto: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeContactDto: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> ContactDto {
+        return
+            try ContactDto(
+                nodeId: FfiConverterUInt64.read(from: &buf), 
+                name: FfiConverterString.read(from: &buf), 
+                verified: FfiConverterBool.read(from: &buf), 
+                ts: FfiConverterUInt64.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: ContactDto, into buf: inout [UInt8]) {
+        FfiConverterUInt64.write(value.nodeId, into: &buf)
+        FfiConverterString.write(value.name, into: &buf)
+        FfiConverterBool.write(value.verified, into: &buf)
+        FfiConverterUInt64.write(value.ts, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeContactDto_lift(_ buf: RustBuffer) throws -> ContactDto {
+    return try FfiConverterTypeContactDto.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeContactDto_lower(_ value: ContactDto) -> RustBuffer {
+    return FfiConverterTypeContactDto.lower(value)
+}
 
 
 /**
@@ -1708,6 +1893,30 @@ public func FfiConverterCallbackInterfaceNodeEventListener_lift(_ handle: UInt64
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterOptionString: FfiConverterRustBuffer {
+    typealias SwiftType = String?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterString.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterString.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterSequenceString: FfiConverterRustBuffer {
     typealias SwiftType = [String]
 
@@ -1725,6 +1934,31 @@ fileprivate struct FfiConverterSequenceString: FfiConverterRustBuffer {
         seq.reserveCapacity(Int(len))
         for _ in 0 ..< len {
             seq.append(try FfiConverterString.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeContactDto: FfiConverterRustBuffer {
+    typealias SwiftType = [ContactDto]
+
+    public static func write(_ value: [ContactDto], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeContactDto.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [ContactDto] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [ContactDto]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeContactDto.read(from: &buf))
         }
         return seq
     }
@@ -1795,13 +2029,22 @@ private let initializationResult: InitializationResult = {
     if bindings_contract_version != scaffolding_contract_version {
         return InitializationResult.contractVersionMismatch
     }
+    if (uniffi_network_checksum_method_node_add_contact() != 43690) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_network_checksum_method_node_connected_peers() != 49082) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_network_checksum_method_node_contacts() != 38436) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_network_checksum_method_node_history() != 26690) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_network_checksum_method_node_is_running() != 53803) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_network_checksum_method_node_mark_verified() != 35553) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_network_checksum_method_node_network_changed() != 13539) {
@@ -1811,6 +2054,12 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_network_checksum_method_node_pending_outbox() != 40128) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_network_checksum_method_node_remove_contact() != 31340) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_network_checksum_method_node_safety_number() != 57011) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_network_checksum_method_node_send_message() != 9287) {

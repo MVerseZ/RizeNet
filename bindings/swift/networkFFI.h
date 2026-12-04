@@ -279,9 +279,19 @@ uint64_t uniffi_network_fn_constructor_node_from_key_file(RustBuffer config, Rus
 uint64_t uniffi_network_fn_constructor_node_new(RustBuffer config, RustCallStatus *_Nonnull out_status
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_NETWORK_FN_METHOD_NODE_ADD_CONTACT
+#define UNIFFI_FFIDEF_UNIFFI_NETWORK_FN_METHOD_NODE_ADD_CONTACT
+RustBuffer uniffi_network_fn_method_node_add_contact(uint64_t ptr, uint64_t node_id, RustBuffer name, RustCallStatus *_Nonnull out_status
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_NETWORK_FN_METHOD_NODE_CONNECTED_PEERS
 #define UNIFFI_FFIDEF_UNIFFI_NETWORK_FN_METHOD_NODE_CONNECTED_PEERS
 RustBuffer uniffi_network_fn_method_node_connected_peers(uint64_t ptr, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_NETWORK_FN_METHOD_NODE_CONTACTS
+#define UNIFFI_FFIDEF_UNIFFI_NETWORK_FN_METHOD_NODE_CONTACTS
+RustBuffer uniffi_network_fn_method_node_contacts(uint64_t ptr, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_NETWORK_FN_METHOD_NODE_HISTORY
@@ -292,6 +302,11 @@ RustBuffer uniffi_network_fn_method_node_history(uint64_t ptr, uint64_t peer, ui
 #ifndef UNIFFI_FFIDEF_UNIFFI_NETWORK_FN_METHOD_NODE_IS_RUNNING
 #define UNIFFI_FFIDEF_UNIFFI_NETWORK_FN_METHOD_NODE_IS_RUNNING
 int8_t uniffi_network_fn_method_node_is_running(uint64_t ptr, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_NETWORK_FN_METHOD_NODE_MARK_VERIFIED
+#define UNIFFI_FFIDEF_UNIFFI_NETWORK_FN_METHOD_NODE_MARK_VERIFIED
+int8_t uniffi_network_fn_method_node_mark_verified(uint64_t ptr, uint64_t node_id, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_NETWORK_FN_METHOD_NODE_NETWORK_CHANGED
@@ -307,6 +322,16 @@ uint64_t uniffi_network_fn_method_node_node_id(uint64_t ptr, RustCallStatus *_No
 #ifndef UNIFFI_FFIDEF_UNIFFI_NETWORK_FN_METHOD_NODE_PENDING_OUTBOX
 #define UNIFFI_FFIDEF_UNIFFI_NETWORK_FN_METHOD_NODE_PENDING_OUTBOX
 RustBuffer uniffi_network_fn_method_node_pending_outbox(uint64_t ptr, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_NETWORK_FN_METHOD_NODE_REMOVE_CONTACT
+#define UNIFFI_FFIDEF_UNIFFI_NETWORK_FN_METHOD_NODE_REMOVE_CONTACT
+int8_t uniffi_network_fn_method_node_remove_contact(uint64_t ptr, uint64_t node_id, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_NETWORK_FN_METHOD_NODE_SAFETY_NUMBER
+#define UNIFFI_FFIDEF_UNIFFI_NETWORK_FN_METHOD_NODE_SAFETY_NUMBER
+RustBuffer uniffi_network_fn_method_node_safety_number(uint64_t ptr, uint64_t node_id, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_NETWORK_FN_METHOD_NODE_SEND_MESSAGE
@@ -594,9 +619,21 @@ void ffi_network_rust_future_free_void(uint64_t handle
 void ffi_network_rust_future_complete_void(uint64_t handle, RustCallStatus *_Nonnull out_status
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_NETWORK_CHECKSUM_METHOD_NODE_ADD_CONTACT
+#define UNIFFI_FFIDEF_UNIFFI_NETWORK_CHECKSUM_METHOD_NODE_ADD_CONTACT
+uint16_t uniffi_network_checksum_method_node_add_contact(void
+    
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_NETWORK_CHECKSUM_METHOD_NODE_CONNECTED_PEERS
 #define UNIFFI_FFIDEF_UNIFFI_NETWORK_CHECKSUM_METHOD_NODE_CONNECTED_PEERS
 uint16_t uniffi_network_checksum_method_node_connected_peers(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_NETWORK_CHECKSUM_METHOD_NODE_CONTACTS
+#define UNIFFI_FFIDEF_UNIFFI_NETWORK_CHECKSUM_METHOD_NODE_CONTACTS
+uint16_t uniffi_network_checksum_method_node_contacts(void
     
 );
 #endif
@@ -609,6 +646,12 @@ uint16_t uniffi_network_checksum_method_node_history(void
 #ifndef UNIFFI_FFIDEF_UNIFFI_NETWORK_CHECKSUM_METHOD_NODE_IS_RUNNING
 #define UNIFFI_FFIDEF_UNIFFI_NETWORK_CHECKSUM_METHOD_NODE_IS_RUNNING
 uint16_t uniffi_network_checksum_method_node_is_running(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_NETWORK_CHECKSUM_METHOD_NODE_MARK_VERIFIED
+#define UNIFFI_FFIDEF_UNIFFI_NETWORK_CHECKSUM_METHOD_NODE_MARK_VERIFIED
+uint16_t uniffi_network_checksum_method_node_mark_verified(void
     
 );
 #endif
@@ -627,6 +670,18 @@ uint16_t uniffi_network_checksum_method_node_node_id(void
 #ifndef UNIFFI_FFIDEF_UNIFFI_NETWORK_CHECKSUM_METHOD_NODE_PENDING_OUTBOX
 #define UNIFFI_FFIDEF_UNIFFI_NETWORK_CHECKSUM_METHOD_NODE_PENDING_OUTBOX
 uint16_t uniffi_network_checksum_method_node_pending_outbox(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_NETWORK_CHECKSUM_METHOD_NODE_REMOVE_CONTACT
+#define UNIFFI_FFIDEF_UNIFFI_NETWORK_CHECKSUM_METHOD_NODE_REMOVE_CONTACT
+uint16_t uniffi_network_checksum_method_node_remove_contact(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_NETWORK_CHECKSUM_METHOD_NODE_SAFETY_NUMBER
+#define UNIFFI_FFIDEF_UNIFFI_NETWORK_CHECKSUM_METHOD_NODE_SAFETY_NUMBER
+uint16_t uniffi_network_checksum_method_node_safety_number(void
     
 );
 #endif

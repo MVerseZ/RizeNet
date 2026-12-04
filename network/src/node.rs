@@ -97,6 +97,28 @@ fn to_dto(rec: &rize_storage::MessageRecord) -> MessageDto {
     }
 }
 
+/// Контакт адресной книги (FFI-форма).
+#[derive(Clone, Debug, uniffi::Record)]
+pub struct ContactDto {
+    /// node_id пира
+    pub node_id: u64,
+    /// человеческое имя
+    pub name: String,
+    /// safety number сверен лично/голосом
+    pub verified: bool,
+    /// когда добавлен/обновлён (UNIX-time)
+    pub ts: u64,
+}
+
+fn contact_dto(c: &rize_contacts::Contact) -> ContactDto {
+    ContactDto {
+        node_id: c.node_id,
+        name: c.name.clone(),
+        verified: c.verified,
+        ts: c.ts,
+    }
+}
+
 /// Узел сети. `start` поднимает P2P listener, gossip-цикл и HTTP API
 /// в отдельных потоках; `stop` закрывает все сессии и ждёт завершения.
 #[derive(uniffi::Object)]
@@ -180,6 +202,48 @@ impl Node {
         crate::store::storage()
             .map(|st| st.pending().iter().map(to_dto).collect())
             .unwrap_or_default()
+    }
+
+    /// Добавляет/обновляет контакт. Ошибка, если хранилище выключено.
+    pub fn add_contact(&self, node_id: u64, name: String) -> Result<ContactDto, NodeError> {
+        let contacts = crate::store::contacts().ok_or_else(|| {
+            NodeError::Storage("хранилище выключено (storage_dir не задан)".to_string())
+        })?;
+        // имя сохраняем, статус верификации не сбрасываем
+        let verified = contacts.get(node_id).is_some_and(|c| c.verified);
+        contacts
+            .upsert(node_id, &name, verified)
+            .map(|c| contact_dto(&c))
+            .map_err(|e| NodeError::Storage(e.to_string()))
+    }
+
+    /// Удаляет контакт. true — контакт был.
+    pub fn remove_contact(&self, node_id: u64) -> bool {
+        crate::store::contacts()
+            .and_then(|c| c.remove(node_id).ok())
+            .unwrap_or(false)
+    }
+
+    /// Все контакты, по имени.
+    pub fn contacts(&self) -> Vec<ContactDto> {
+        crate::store::contacts()
+            .map(|c| c.list().iter().map(contact_dto).collect())
+            .unwrap_or_default()
+    }
+
+    /// Отмечает контакт верифицированным (safety number сверен).
+    /// false — контакта нет.
+    pub fn mark_verified(&self, node_id: u64) -> bool {
+        crate::store::contacts()
+            .and_then(|c| c.mark_verified(node_id).ok())
+            .unwrap_or(false)
+    }
+
+    /// Safety number пира для сверки: 6 групп цифр из его DSA-ключа.
+    /// None — ключ ещё неизвестен (пир ни разу не проходил полный
+    /// handshake с этим узлом).
+    pub fn safety_number(&self, node_id: u64) -> Option<String> {
+        crate::keystore::cached_key(node_id).map(|keys| rize_contacts::safety_number(&keys.dsa))
     }
 
     /// Поднимает потоки узла. Глобальное состояние (chain_id, таблица

@@ -1,0 +1,8 @@
+[package]
+name = "rize-contacts"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+rize-security = { path = "../security" }
+sha2 = "0.10"
