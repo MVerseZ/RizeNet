@@ -1,118 +1,46 @@
-use crate::data::{Frame, HandshakeAuth, MessageBody, Packet, PacketKind};
-use crate::events::{self, NodeEvent, PacketDirection, PacketTrace};
-use crate::protocol::{read_frame, write_frame};
-use rize_core::peers::{self, PeerState};
-use rize_core::state::{
-    self, STATUS_HANDSHAKE, STATUS_ONLINE, STATUS_PREHANDSHAKE, STATUS_SYNC, State,
-};
-use std::collections::{HashMap, HashSet, VecDeque};
+//! Сессия соединения с пиром: автомат рукопожатия, криптография,
+//! читатель/писатель пакетов, TCP listener.
+
 use std::io;
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+use rize_core::peers;
+use rize_core::state::{
+    self, STATUS_HANDSHAKE, STATUS_ONLINE, STATUS_PREHANDSHAKE, STATUS_SYNC, State,
+};
 
-/// Пауза между проходами gossip-цикла по таблице пиров.
-const GOSSIP_INTERVAL: Duration = Duration::from_secs(5);
+use crate::CONNECT_TIMEOUT;
+use crate::data::{Frame, HandshakeAuth, MessageBody, Packet, PacketKind};
+use crate::events::{self, NodeEvent, PacketDirection, PacketTrace};
+use crate::gossip::known_peers;
+use crate::keystore::{cache_key, cached_key, ensure_node_identity, require_encryption};
+use crate::messages::{e2e_signed_bytes, mark_message_seen};
+use crate::nat::{my_external_addr, punch_mark, punch_recent};
+use crate::protocol::{read_frame, write_frame};
+use crate::registry::{has_direct_session, registry, send_to_online_sessions};
+use crate::routing::{
+    MAX_ROUTE_HOPS, Route, announce_routes, build_route_announcement, forward_towards, routes,
+};
 
-/// Максимум одновременных исходящих соединений.
-const MAX_OUTBOUND: usize = 8;
-
-/// Сколько адресов отдаём в ответе на GetPeers.
-const PEERS_RESPONSE_LIMIT: usize = 16;
-
-/// Известные узлы из таблицы пиров (для ответа на GetPeers).
-pub fn known_peers() -> Vec<SocketAddr> {
-    peers::with_peers(|t| t.snapshot(PEERS_RESPONSE_LIMIT))
-}
-
-/// Как часто шлём пакет, пока соединение живо.
+/// Как часто шлём пакет на ранних стадиях соединения.
 const PACKET_INTERVAL: Duration = Duration::from_millis(500);
 
-/// Цикл до флага stop: подключается ко всем Known-пирам из таблицы,
-/// каждое соединение — в своём потоке. После разрыва пир возвращается
-/// в ротацию и будет переподключён на следующем проходе.
-pub fn gossip_loop(
-    self_addr: SocketAddr,
-    node_id: u64,
-    identity: Arc<rize_security::Identity>,
-    stop: Arc<AtomicBool>,
-) {
-    ensure_node_identity(&identity);
-    while !stop.load(Ordering::Relaxed) {
-        let free_slots = peers::with_peers(|t| MAX_OUTBOUND.saturating_sub(t.outbound_count()));
-        if free_slots > 0 {
-            let candidates = peers::with_peers(|t| t.candidates());
-            for addr in candidates.into_iter().take(free_slots) {
-                peers::with_peers_mut(|t| t.mark(&addr, PeerState::Connecting));
-                let identity = Arc::clone(&identity);
-                thread::spawn(
-                    move || match dial(addr, node_id, identity, self_addr.port()) {
-                        // дубль: к пиру уже есть живое соединение (входящее) —
-                        // не передозваниваемся, иначе крутились бы по кругу
-                        Ok(SessionEnd::Duplicate) => {
-                            peers::with_peers_mut(|t| t.mark(&addr, PeerState::Connected));
-                        }
-                        Ok(SessionEnd::Closed) => {
-                            peers::with_peers_mut(|t| t.release(&addr));
-                        }
-                        Err(e) => {
-                            eprintln!("[!] dial {}: {}", addr, e);
-                            // после MAX_DIAL_ATTEMPTS неудач подряд пир
-                            // помечается Dead и больше не дозванивается
-                            if peers::with_peers_mut(|t| t.dial_failed(&addr)) {
-                                eprintln!(
-                                    "[!] {} unreachable after {} attempts, giving up",
-                                    addr,
-                                    peers::MAX_DIAL_ATTEMPTS
-                                );
-                            }
-                        }
-                    },
-                );
-            }
-        }
-        // спим до следующего прохода, но просыпаемся мгновенно
-        // по сигналу смены сети (network_changed)
-        let mut slept = Duration::ZERO;
-        while slept < GOSSIP_INTERVAL {
-            if stop.load(Ordering::Relaxed) || GOSSIP_KICK.swap(false, Ordering::Relaxed) {
-                break;
-            }
-            thread::sleep(Duration::from_millis(100));
-            slept += Duration::from_millis(100);
-        }
-    }
-}
-
-/// Исходящее подключение: dial -> сессия, живущая, пока живо соединение.
-fn dial(
-    addr: SocketAddr,
-    node_id: u64,
-    identity: Arc<rize_security::Identity>,
-    listen_port: u16,
-) -> io::Result<SessionEnd> {
-    let stream = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT)?;
-    stream.set_nodelay(true)?;
-    stream.set_read_timeout(Some(Duration::from_secs(60)))?;
-    stream.set_write_timeout(Some(Duration::from_secs(30)))?;
-
-    peers::with_peers_mut(|t| t.mark(&addr, PeerState::Connected));
-    run_session(stream, node_id, identity, addr, true, listen_port)
-}
+/// Как часто освежаем анонсы маршрутизации.
+const ROUTE_ANNOUNCE_INTERVAL: Duration = Duration::from_secs(30);
 
 /// Статус автомата рукопожатия одного соединения. Переходы только вперёд.
-struct Status(AtomicU8);
+pub(crate) struct Status(AtomicU8);
 
 impl Status {
     fn new() -> Self {
         Self(AtomicU8::new(STATUS_PREHANDSHAKE))
     }
 
-    fn get(&self) -> u8 {
+    pub(crate) fn get(&self) -> u8 {
         self.0.load(Ordering::Relaxed)
     }
 
@@ -142,20 +70,20 @@ struct Crypto {
 /// автомата, счётчик seq и writer — переходы одного пира не влияют
 /// на других. Писатель один на два потока (Mutex), чтобы фреймы
 /// не перемешивались в сокете.
-struct Session {
-    node_id: u64,
-    session_id: u64,
+pub(crate) struct Session {
+    pub(crate) node_id: u64,
+    pub(crate) session_id: u64,
     /// идентичность узла — подпись KEM-ключа в handshake
-    identity: Arc<rize_security::Identity>,
+    pub(crate) identity: Arc<rize_security::Identity>,
     /// true, если это исходящее соединение (мы позвонили пиру)
-    outgoing: bool,
+    pub(crate) outgoing: bool,
     /// адрес пира на другом конце
-    remote: SocketAddr,
+    pub(crate) remote: SocketAddr,
     /// наш listen-порт — сообщаем пиру в prehandshake
-    listen_port: u16,
+    pub(crate) listen_port: u16,
     /// node_id пира, за которым закреплена сессия (0 — ещё не известен)
-    peer_id: AtomicU64,
-    status: Status,
+    pub(crate) peer_id: AtomicU64,
+    pub(crate) status: Status,
     seq: AtomicU64,
     /// handshake/sync отправлены (гарантия «ровно один раз» на сессию:
     /// автомат может перескакивать стадии на быстрых соединениях)
@@ -164,403 +92,10 @@ struct Session {
     writer: Mutex<TcpStream>,
     crypto: Mutex<Crypto>,
     /// наш внешний адрес, как его видит этот пир (из пакета MyAddr)
-    external_addr: Mutex<Option<SocketAddr>>,
+    pub(crate) external_addr: Mutex<Option<SocketAddr>>,
     /// момент последнего входящего фрейма — для адаптивного keepalive:
     /// если пир сам шлёт трафик, наш пинг можно пропустить
     last_recv: Mutex<std::time::Instant>,
-}
-
-/// Реестр активных сессий: отсев дублей по node_id пира, рассылка
-/// сообщений и принудительное закрытие сокетов при остановке узла.
-#[derive(Default)]
-struct Registry {
-    /// peer_id -> session_id: какая сессия обслуживает пира
-    by_peer: HashMap<u64, u64>,
-    /// session_id -> сессия
-    sessions: HashMap<u64, Arc<Session>>,
-}
-
-static REGISTRY: OnceLock<Mutex<Registry>> = OnceLock::new();
-
-fn registry() -> &'static Mutex<Registry> {
-    REGISTRY.get_or_init(|| Mutex::new(Registry::default()))
-}
-
-/// Закрывает сокеты всех активных сессий (остановка узла).
-pub(crate) fn shutdown_all_sessions() {
-    let registry = registry().lock().unwrap();
-    for session in registry.sessions.values() {
-        session.shutdown_socket();
-    }
-}
-
-/// Шлёт пакет всем online-сессиям (кроме `exclude_session`).
-/// Возвращает число сессий, которым отправлено.
-fn send_to_online_sessions(packet: &Packet, exclude_session: Option<u64>) -> usize {
-    let sessions: Vec<Arc<Session>> = registry()
-        .lock()
-        .unwrap()
-        .sessions
-        .values()
-        .cloned()
-        .collect();
-    sessions
-        .iter()
-        .filter(|s| Some(s.session_id) != exclude_session)
-        .filter(|s| s.status.get() == STATUS_ONLINE)
-        .filter(|s| s.send(packet).is_ok())
-        .count()
-}
-
-/// Кэш id уже виденных сообщений — дедупликация при ретрансляции по mesh.
-/// Хранит последние SEEN_MESSAGES_CAP идентификаторов.
-const SEEN_MESSAGES_CAP: usize = 4096;
-
-#[derive(Default)]
-struct SeenMessages {
-    set: HashSet<u128>,
-    order: VecDeque<u128>,
-}
-
-static SEEN_MESSAGES: OnceLock<Mutex<SeenMessages>> = OnceLock::new();
-
-fn seen_messages() -> &'static Mutex<SeenMessages> {
-    SEEN_MESSAGES.get_or_init(|| Mutex::new(SeenMessages::default()))
-}
-
-/// true, если сообщение новое; id запоминается.
-fn mark_message_seen(id: u128) -> bool {
-    let mut seen = seen_messages().lock().unwrap();
-    if !seen.set.insert(id) {
-        return false;
-    }
-    seen.order.push_back(id);
-    if seen.order.len() > SEEN_MESSAGES_CAP
-        && let Some(old) = seen.order.pop_front()
-    {
-        seen.set.remove(&old);
-    }
-    true
-}
-
-fn gen_message_id() -> u128 {
-    static COUNTER: AtomicU64 = AtomicU64::new(1);
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    (nanos << 32) ^ COUNTER.fetch_add(1, Ordering::Relaxed) as u128
-}
-
-/// Проверенные ключи пира из полного handshake.
-#[derive(Clone)]
-struct PeerKeys {
-    /// ML-DSA — проверка подписей
-    dsa: Vec<u8>,
-    /// долгоживущий ML-KEM — шифрование E2E-сообщений пиру
-    lt_kem: Vec<u8>,
-}
-
-/// Кэш проверенных ключей пиров по их node_id.
-/// Привязка ключ <-> node_id неизменна (node_id — хэш DSA-ключа),
-/// поэтому инвалидация не нужна: ротация ключа = новый node_id.
-static KEY_CACHE: OnceLock<Mutex<HashMap<u64, PeerKeys>>> = OnceLock::new();
-
-fn key_cache() -> &'static Mutex<HashMap<u64, PeerKeys>> {
-    KEY_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-fn cached_key(node_id: u64) -> Option<PeerKeys> {
-    key_cache().lock().unwrap().get(&node_id).cloned()
-}
-
-fn cache_key(node_id: u64, dsa: &[u8], lt_kem: &[u8]) {
-    key_cache().lock().unwrap().insert(
-        node_id,
-        PeerKeys {
-            dsa: dsa.to_vec(),
-            lt_kem: lt_kem.to_vec(),
-        },
-    );
-}
-
-/// Идентичность узла для операций вне сессий (подпись E2E-сообщений).
-/// Устанавливается при старте listener'а/gossip — первый вызов wins.
-static NODE_IDENTITY: OnceLock<Arc<rize_security::Identity>> = OnceLock::new();
-
-pub(crate) fn ensure_node_identity(identity: &Arc<rize_security::Identity>) {
-    let _ = NODE_IDENTITY.set(Arc::clone(identity));
-}
-
-fn node_identity() -> Option<&'static Arc<rize_security::Identity>> {
-    NODE_IDENTITY.get()
-}
-
-/// Политика «только шифрованные сессии»: handshake без KEM-ключа
-/// отклоняется. Закрывает downgrade-атаку, при которой MITM вырезает
-/// KEM-поля из рукопожатия и стороны соглашаются на plaintext.
-static REQUIRE_ENCRYPTION: AtomicBool = AtomicBool::new(false);
-
-/// Включает/выключает политику «только шифрованные сессии».
-pub fn set_require_encryption(required: bool) {
-    REQUIRE_ENCRYPTION.store(required, Ordering::Relaxed);
-}
-
-fn require_encryption() -> bool {
-    REQUIRE_ENCRYPTION.load(Ordering::Relaxed)
-}
-
-/// Маршрут к узлу: через какую сессию отправлять и сколько хопов.
-#[derive(Clone, Copy)]
-struct Route {
-    session_id: u64,
-    hops: u8,
-}
-
-/// Максимальная длина маршрута — защита от разрастания таблицы
-/// и петлей анонсов в больших mesh.
-const MAX_ROUTE_HOPS: u8 = 4;
-
-/// Сколько записей отдаём в анонсе достижимости.
-const MAX_ROUTE_ANNOUNCE: usize = 64;
-
-/// Таблица маршрутов: node_id получателя -> следующий хоп.
-/// Прямые пиры в таблицу не входят — они и так в реестре сессий.
-static ROUTES: OnceLock<Mutex<HashMap<u64, Route>>> = OnceLock::new();
-
-fn routes() -> &'static Mutex<HashMap<u64, Route>> {
-    ROUTES.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-/// Анонс достижимости: прямые online-пиры (1 хоп) + известные маршруты.
-fn build_route_announcement(node_id: u64) -> Vec<(u64, u8)> {
-    let mut entries: Vec<(u64, u8)> = Vec::new();
-    {
-        let registry = registry().lock().unwrap();
-        for (peer_id, session_id) in &registry.by_peer {
-            if let Some(s) = registry.sessions.get(session_id)
-                && s.status.get() == STATUS_ONLINE
-                && s.node_id == node_id
-                && *peer_id != node_id
-            {
-                entries.push((*peer_id, 1));
-            }
-        }
-    }
-    {
-        let routes = routes().lock().unwrap();
-        for (id, route) in routes.iter() {
-            if *id != node_id && !entries.iter().any(|(e, _)| e == id) {
-                entries.push((*id, route.hops));
-            }
-        }
-    }
-    entries.sort_by_key(|(_, hops)| *hops);
-    entries.truncate(MAX_ROUTE_ANNOUNCE);
-    entries
-}
-
-/// Рассылает анонс достижимости всем online-сессиям узла.
-fn announce_routes(node_id: u64) {
-    let packet = Packet::route(&build_route_announcement(node_id));
-    send_to_online_sessions(&packet, None);
-}
-
-/// Адресная доставка: прямой пир или маршрут из таблицы.
-/// Возвращает true, если сообщение ушло адресно (флуд не нужен).
-fn forward_towards(to: u64, exclude_session: Option<u64>, packet: &Packet) -> bool {
-    // 1. прямой пир
-    let direct_session = registry().lock().unwrap().by_peer.get(&to).copied();
-    if let Some(session_id) = direct_session
-        && Some(session_id) != exclude_session
-    {
-        let session = registry()
-            .lock()
-            .unwrap()
-            .sessions
-            .get(&session_id)
-            .cloned();
-        if let Some(s) = session
-            && s.status.get() == STATUS_ONLINE
-            && s.send(packet).is_ok()
-        {
-            return true;
-        }
-    }
-
-    // 2. маршрут из таблицы
-    let route = routes().lock().unwrap().get(&to).copied();
-    if let Some(route) = route {
-        if Some(route.session_id) == exclude_session {
-            // маршрут ведёт обратно к отправителю — это петля
-            return false;
-        }
-        let session = registry()
-            .lock()
-            .unwrap()
-            .sessions
-            .get(&route.session_id)
-            .cloned();
-        match session {
-            Some(s) if s.status.get() == STATUS_ONLINE && s.send(packet).is_ok() => return true,
-            _ => {
-                // маршрут протух — убираем, уйдём в флуд
-                routes().lock().unwrap().remove(&to);
-            }
-        }
-    }
-    false
-}
-
-/// Журнал недавних пробитий: защита от пинг-понга Punch-ответов
-/// (A просит B, B отвечает A, A не должен отвечать на ответ).
-static PUNCH_LOG: OnceLock<Mutex<HashMap<u64, std::time::Instant>>> = OnceLock::new();
-
-fn punch_log() -> &'static Mutex<HashMap<u64, std::time::Instant>> {
-    PUNCH_LOG.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-fn punch_recent(node_id: u64) -> bool {
-    punch_log()
-        .lock()
-        .unwrap()
-        .get(&node_id)
-        .is_some_and(|t| t.elapsed() < Duration::from_secs(30))
-}
-
-fn punch_mark(node_id: u64) {
-    punch_log()
-        .lock()
-        .unwrap()
-        .insert(node_id, std::time::Instant::now());
-}
-
-/// Есть ли уже прямое online-соединение с узлом.
-fn has_direct_session(node_id: u64) -> bool {
-    let registry = registry().lock().unwrap();
-    registry
-        .by_peer
-        .get(&node_id)
-        .and_then(|sid| registry.sessions.get(sid))
-        .is_some_and(|s| s.status.get() == STATUS_ONLINE)
-}
-
-/// Наш внешний адрес, каким его видят пиры (из любой online-сессии,
-/// получившей MyAddr). Нужен для hole punching.
-fn my_external_addr() -> Option<SocketAddr> {
-    let sessions: Vec<Arc<Session>> = registry()
-        .lock()
-        .unwrap()
-        .sessions
-        .values()
-        .cloned()
-        .collect();
-    sessions
-        .iter()
-        .filter(|s| s.status.get() == STATUS_ONLINE)
-        .find_map(|s| *s.external_addr.lock().unwrap())
-}
-
-/// Инициирует hole punching к узлу `target`: шлёт ему Punch со своим
-/// внешним адресом (адресно по маршруту или флудом). Получатель ответит
-/// своим адресом и позвонит; обе стороны попробуют прямое соединение.
-/// Возвращает число сессий, которым ушёл запрос (0 — нет пути/адреса).
-pub fn punch_to(target: u64) -> usize {
-    let Some(addr) = my_external_addr() else {
-        return 0;
-    };
-    // наш id глазами пиров — из online-сессии (в проде совпадает
-    // с identity.node_id()); fallback — идентичность
-    let node_id = {
-        let registry = registry().lock().unwrap();
-        registry
-            .sessions
-            .values()
-            .find(|s| s.status.get() == STATUS_ONLINE)
-            .map(|s| s.node_id)
-    }
-    .or_else(|| node_identity().map(|i| i.node_id()));
-    let Some(node_id) = node_id else {
-        return 0;
-    };
-    punch_mark(target);
-    let packet = Packet::punch(node_id, target, &addr);
-    if forward_towards(target, None, &packet) {
-        1
-    } else {
-        send_to_online_sessions(&packet, None)
-    }
-}
-
-/// Отправляет текстовое сообщение пиру с node_id `to`.
-/// Если долгоживущий KEM-ключ получателя известен (из полного handshake),
-/// тело шифруется E2E и подписывается — ретрансляторы видят только `to`.
-/// Иначе — открытый текст (совместимость).
-/// Возвращает число сессий, которым сообщение ушло с этого узла.
-pub fn send_message_to(to: u64, text: &str) -> usize {
-    let id = gen_message_id();
-    mark_message_seen(id);
-
-    let packet = match (node_identity(), cached_key(to)) {
-        (Some(identity), Some(keys)) => {
-            match rize_security::e2e_encrypt(&keys.lt_kem, text.as_bytes()) {
-                Some((capsule, ciphertext)) => {
-                    let from = identity.node_id();
-                    let signature =
-                        identity.sign(&e2e_signed_bytes(id, to, from, &capsule, &ciphertext));
-                    Packet::message_e2e(id, to, from, &signature, &capsule, &ciphertext)
-                }
-                None => Packet::message(id, to, text),
-            }
-        }
-        _ => Packet::message(id, to, text),
-    };
-    // адресно, если знаем путь; иначе флуд по mesh
-    if forward_towards(to, None, &packet) {
-        1
-    } else {
-        send_to_online_sessions(&packet, None)
-    }
-}
-
-/// Байты, которые автор подписывает в E2E-сообщении.
-fn e2e_signed_bytes(id: u128, to: u64, from: u64, capsule: &[u8], ciphertext: &[u8]) -> Vec<u8> {
-    let mut buf = Vec::new();
-    buf.extend_from_slice(&id.to_be_bytes());
-    buf.extend_from_slice(&to.to_be_bytes());
-    buf.extend_from_slice(&from.to_be_bytes());
-    buf.extend_from_slice(capsule);
-    buf.extend_from_slice(ciphertext);
-    buf
-}
-
-/// Информация об активном соединении с пиром.
-#[derive(Debug, Clone, uniffi::Record)]
-pub struct PeerInfo {
-    /// node_id пира (0 — рукопожатие ещё не началось)
-    pub peer_id: u64,
-    /// адрес пира на другом конце соединения
-    pub addr: String,
-    /// true — соединение исходящее (мы позвонили)
-    pub outgoing: bool,
-    /// стадия автомата сессии (1..4, 4 = online)
-    pub status: u8,
-}
-
-/// Список активных соединений узла.
-pub fn connected_peers() -> Vec<PeerInfo> {
-    registry()
-        .lock()
-        .unwrap()
-        .sessions
-        .values()
-        .map(|s| PeerInfo {
-            peer_id: s.peer_id.load(Ordering::Relaxed),
-            addr: s.remote.to_string(),
-            outgoing: s.outgoing,
-            status: s.status.get(),
-        })
-        .collect()
 }
 
 static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
@@ -600,7 +135,7 @@ impl Session {
 
     /// Шлёт один пакет через общий writer. После установки шифра
     /// (статус online) пакеты уходят зашифрованными.
-    fn send(&self, packet: &Packet) -> io::Result<()> {
+    pub(crate) fn send(&self, packet: &Packet) -> io::Result<()> {
         let n = self.seq.fetch_add(1, Ordering::Relaxed);
         let payload = {
             let crypto = self.crypto.lock().unwrap();
@@ -623,13 +158,12 @@ impl Session {
     }
 
     /// Принудительно закрывает сокет (остановка узла, вытеснение дубля).
-    fn shutdown_socket(&self) {
+    pub(crate) fn shutdown_socket(&self) {
         let _ = self.writer.lock().unwrap().shutdown(Shutdown::Both);
     }
 
     /// Строит handshake: полный (с DSA и долгоживущим KEM) или короткий —
     /// если ключи пира уже в кэше, они опускаются (~2,6 КБ экономии).
-    /// Подпись покрывает эфемерный и долгоживущий KEM-ключи.
     fn build_handshake(&self, full: bool) -> Packet {
         let st: State = state::with_state(|st| *st);
         let crypto = self.crypto.lock().unwrap();
@@ -739,7 +273,7 @@ impl Session {
 
 /// Чем закончилась сессия — от этого зависит, вернуть ли пира
 /// в ротацию кандидатов на переподключение.
-enum SessionEnd {
+pub(crate) enum SessionEnd {
     /// пир отключился или ошибка — пир снова кандидат
     Closed,
     /// соединение закрыто как дубль: живое соединение к пиру уже есть
@@ -749,7 +283,7 @@ enum SessionEnd {
 /// Общая часть после подключения: писатель шлёт пакеты по таймеру,
 /// читатель разбирает входящие и отвечает на запросы.
 /// Живёт, пока живо соединение.
-fn run_session(
+pub(crate) fn run_session(
     mut stream: TcpStream,
     node_id: u64,
     identity: Arc<rize_security::Identity>,
@@ -1159,19 +693,6 @@ fn session_reader(
     Ok(SessionEnd::Closed)
 }
 
-/// Сигнал gossip-циклу «проснись немедленно» (смена сети).
-static GOSSIP_KICK: AtomicBool = AtomicBool::new(false);
-
-/// Смена сети (Wi-Fi <-> LTE, пробуждение): все TCP-сессии мертвы.
-/// Рвём их сразу и будим gossip-цикл — переподключение за доли секунды
-/// вместо ожидания таймаутов чтения (60 с) и интервала цикла (5 с).
-/// Мобильное приложение вызывает это из callback'а изменения связности.
-pub fn network_changed() {
-    shutdown_all_sessions();
-    peers::with_peers_mut(|t| t.release_all());
-    GOSSIP_KICK.store(true, Ordering::Relaxed);
-}
-
 /// Интервал keepalive по возрасту сессии: свежие сессии пингуются
 /// часто (отзывчивость), устоявшиеся — редко (батарея мобильных;
 /// TCP-маппинг NAT живёт долго и без частых пакетов).
@@ -1184,9 +705,6 @@ fn ping_interval(session_age: Duration) -> Duration {
         Duration::from_secs(25)
     }
 }
-
-/// Как часто освежаем анонсы маршрутизации.
-const ROUTE_ANNOUNCE_INTERVAL: Duration = Duration::from_secs(30);
 
 /// Шлёт пакеты по текущему статусу сессии:
 /// 0x1 prehandshake, 0x2/0x3 подстраховка handshake/sync, 0x4 ping.
@@ -1283,7 +801,6 @@ fn handle_connection(
 mod tests {
     use super::*;
     use std::io::Read as _;
-    use std::net::TcpListener;
 
     /// Пара соединённых сокетов на loopback.
     fn tcp_pair() -> (TcpStream, TcpStream) {

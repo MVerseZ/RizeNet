@@ -164,7 +164,7 @@ fn rpc_dispatch(body: &[u8]) -> String {
             let text = request.params.get("text").and_then(Value::as_str);
             match (to, text) {
                 (Some(to), Some(text)) => {
-                    let delivered = crate::network::send_message_to(to, text);
+                    let delivered = crate::send_message_to(to, text);
                     json!({
                         "jsonrpc": "2.0",
                         "id": id,
@@ -179,7 +179,7 @@ fn rpc_dispatch(body: &[u8]) -> String {
             // params: {"to": <node_id u64>} — инициировать hole punching
             match request.params.get("to").and_then(Value::as_u64) {
                 Some(to) => {
-                    let sent = crate::network::punch_to(to);
+                    let sent = crate::punch_to(to);
                     json!({
                         "jsonrpc": "2.0",
                         "id": id,
@@ -192,7 +192,7 @@ fn rpc_dispatch(body: &[u8]) -> String {
         }
         Some(method) if method == "getPeers" => {
             // список активных соединений узла
-            let peers: Vec<Value> = crate::network::connected_peers()
+            let peers: Vec<Value> = crate::connected_peers()
                 .iter()
                 .map(|p| {
                     json!({

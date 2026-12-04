@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex, Once};
 use std::thread::{self, JoinHandle};
 
 use crate::events::{self, NodeEventListener};
-use crate::network::shutdown_all_sessions;
+use crate::registry::shutdown_all_sessions;
 use crate::{gossip_loop, start_http_listener, start_listener};
 
 /// Конфигурация узла. Адреса — строки `"ip:port"`.
@@ -109,12 +109,12 @@ impl Node {
     /// Возвращает число сессий, которым сообщение ушло с этого узла
     /// (0 — нет online-пиров).
     pub fn send_message(&self, to: u64, text: String) -> u32 {
-        crate::network::send_message_to(to, &text) as u32
+        crate::send_message_to(to, &text) as u32
     }
 
     /// Список активных соединений узла.
-    pub fn connected_peers(&self) -> Vec<crate::network::PeerInfo> {
-        crate::network::connected_peers()
+    pub fn connected_peers(&self) -> Vec<crate::PeerInfo> {
+        crate::connected_peers()
     }
 
     /// Поднимает потоки узла. Глобальное состояние (chain_id, таблица
@@ -145,7 +145,7 @@ impl Node {
 
         self.stop.store(false, Ordering::Relaxed);
         let node_id = self.identity.node_id();
-        crate::network::set_require_encryption(self.config.require_encryption);
+        crate::set_require_encryption(self.config.require_encryption);
 
         let stop = Arc::clone(&self.stop);
         let identity = Arc::clone(&self.identity);
@@ -175,7 +175,7 @@ impl Node {
     /// сессии и немедленно переподключается к пирам. Мобильное
     /// приложение вызывает это из callback'а изменения связности.
     pub fn network_changed(&self) {
-        crate::network::network_changed();
+        crate::network_changed();
     }
 
     /// Останавливает узел: закрывает все сессии и ждёт потоки.
