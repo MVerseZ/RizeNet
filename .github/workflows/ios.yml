@@ -1,0 +1,42 @@
+name: iOS
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+    branches: [master]
+
+env:
+  CARGO_TERM_COLOR: always
+  # см. ios/build-xcframework.sh: без этого линковка падает на ___chkstk_darwin
+  IPHONEOS_DEPLOYMENT_TARGET: "13.0"
+
+jobs:
+  ios:
+    name: xcframework + smoke
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios, aarch64-apple-ios-sim, x86_64-apple-ios
+      - uses: Swatinem/rust-cache@v2
+      - name: Generate Swift bindings
+        run: |
+          cargo build -p network
+          cargo run -q -p network --bin uniffi-bindgen -- generate \
+            --library target/debug/libnetwork.dylib \
+            --language swift \
+            --out-dir bindings/swift
+      - name: Build xcframework
+        run: bash ios/build-xcframework.sh
+      - name: Build smoke (simulator)
+        working-directory: ios/Smoke
+        run: xcodebuild -scheme Smoke -destination 'generic/platform=iOS Simulator' build
+      - name: Build smoke (device, no signing)
+        working-directory: ios/Smoke
+        run: xcodebuild -scheme Smoke -destination 'generic/platform=iOS' CODE_SIGNING_ALLOWED=NO build
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ios-artifacts
+          path: ios/RizeNetNetwork.xcframework

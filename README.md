@@ -1,5 +1,9 @@
 # rizeNet
 
+[![CI](https://github.com/MVerseZ/RizeNet/actions/workflows/ci.yml/badge.svg)](https://github.com/MVerseZ/RizeNet/actions/workflows/ci.yml)
+[![Android](https://github.com/MVerseZ/RizeNet/actions/workflows/android.yml/badge.svg)](https://github.com/MVerseZ/RizeNet/actions/workflows/android.yml)
+[![iOS](https://github.com/MVerseZ/RizeNet/actions/workflows/ios.yml/badge.svg)](https://github.com/MVerseZ/RizeNet/actions/workflows/ios.yml)
+
 Ядро P2P-мессенджера на Rust: самоорганизующаяся mesh-сеть, постквантовая
 криптография, сквозное (E2E) шифрование сообщений, офлайн-очередь с
 зашифрованным локальным хранилищем, JSON-RPC API и UniFFI-привязки
@@ -136,6 +140,48 @@ cargo ndk -t x86         build -p network --release
 Голый `cargo build --target aarch64-linux-android` не подойдёт: крейты
 с C-кодом (`pqcrypto-internals`) не найдут компилятор — `cargo ndk`
 сам выставляет build-скриптам пути к clang из NDK.
+
+### AAR и smoke-приложение
+
+Проект `android/` (Gradle, AGP 8.13) упаковывает `.so` и биндинги в AAR;
+`smoke-app` — заглушка, вызывающая `Node().start()`:
+
+```bash
+bash android/prepare-android-libs.sh          # .so из target/ + network.kt в модуль
+cd android && gradle :network:assembleRelease # → network/build/outputs/aar/network-release.aar
+gradle :smoke-app:assembleDebug               # → smoke-app/build/outputs/apk/debug/smoke-app-debug.apk
+```
+
+Нюансы: Gradle запускать под JDK 17–21 (в Android Studio есть встроенный —
+`C:\Program Files\Android\Android Studio\jbr`), системный JDK 25 несовместим
+с AGP; `ANDROID_HOME` должен указывать на SDK. Приложение в `android/` —
+подключается к Gradle-проекту как `implementation(project(":network"))`
+или готовый `network-release.aar`.
+
+### iOS (xcframework + SPM)
+
+Собирается только на macOS с Xcode (локально или на раннере `macos-15`):
+
+```bash
+bash ios/build-xcframework.sh
+# собирает libnetwork.a под aarch64-apple-ios (устройство) и
+# aarch64-apple-ios-sim + x86_64-apple-ios (симулятор, склейка lipo),
+# упаковывает в ios/RizeNetNetwork.xcframework и копирует network.swift
+# в ios/Sources/RizeNetNetwork/
+```
+
+Результат — SPM-пакет `ios/` (`binaryTarget` xcframework + Swift-обёртка),
+подключается в Xcode через *Add Package Dependencies* → путь к `ios/`.
+Smoke-проверка (`ios/Smoke` — пакет, вызывающий `Node(config:).start()`):
+
+```bash
+cd ios/Smoke
+xcodebuild -scheme Smoke -destination 'generic/platform=iOS Simulator' build
+xcodebuild -scheme Smoke -destination 'generic/platform=iOS' CODE_SIGNING_ALLOWED=NO build
+```
+
+Сборка под устройство работает без аккаунта разработчика; подпись нужна
+только для установки на реальный iPhone.
 
 ## Структура
 

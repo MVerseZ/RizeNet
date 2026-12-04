@@ -2,3 +2,17 @@
 .zed
 node.key
 storage/
+
+# Android
+android/.idea
+android/.gradle
+android/gradle*
+android/local.properties
+android/network/src/main/jniLibs
+android/network/src/main/kotlin
+**/build/
+
+# iOS (генерируется ios/build-xcframework.sh)
+ios/RizeNetNetwork.xcframework
+ios/Sources
+ios/Smoke/.build
