@@ -1,17 +1,32 @@
 # rizeNet
 
-P2P mesh-сеть на Rust: самоорганизующаяся топология, постквантовое шифрование
-трафика (ML-KEM + AES-256-GCM), подписанное рукопожатие (ML-DSA), адресные
-текстовые сообщения через mesh, JSON-RPC API и UniFFI-привязки (Kotlin/Swift).
+Ядро P2P-мессенджера на Rust: самоорганизующаяся mesh-сеть, постквантовая
+криптография, сквозное (E2E) шифрование сообщений, офлайн-очередь с
+зашифрованным локальным хранилищем, JSON-RPC API и UniFFI-привязки
+(Kotlin/Swift) для мобильных приложений.
+
+## Возможности
+
+- **Mesh**: самоорганизация из одного seed-узла, адресная маршрутизация
+  (флуд только для неизвестных адресатов), дедуп соединений,
+  hole punching через seed-rendezvous, адаптивный keepalive для батареи.
+- **Криптография**: подписанное рукопожатие (ML-DSA, анти-MITM),
+  шифрование сессий (ML-KEM + AES-256-GCM, forward secrecy),
+  E2E-сообщения с подписью автора, защита от downgrade (`-secure`).
+- **Хранилище**: зашифрованная история сообщений и очередь исходящих —
+  переживают перезапуск, ключ выводится из идентичности узла,
+  недоставленное доотправляется автоматически.
+- **Мобильность**: персистентная идентичность, мгновенное переподключение
+  при смене сети (`networkChanged()`), UniFFI-биндинги.
 
 ## Быстрый старт
 
 ```bash
 cargo build
 # узел 1
-./target/debug/rizeNet -p 9091 -http 8081 -key node1.key -peers 127.0.0.1:9092
+./target/debug/rizeNet -p 9091 -http 8081 -key node1.key -storage st1 -peers 127.0.0.1:9092
 # узел 2
-./target/debug/rizeNet -p 9092 -http 8082 -key node2.key -peers 127.0.0.1:9091
+./target/debug/rizeNet -p 9092 -http 8082 -key node2.key -storage st2 -peers 127.0.0.1:9091
 ```
 
 Узлы найдут друг друга, пройдут рукопожатие и выйдут в online.
@@ -24,7 +39,7 @@ cargo build
 | `-http <порт>` | `8081` | порт HTTP JSON-RPC API |
 | `-bind <ip>` | `127.0.0.1` | адрес привязки listener'ов (`0.0.0.0` в контейнере) |
 | `-peers <ip:port,...>` | встроенные seed | начальные пиры через запятую; `-peers ""` — без них |
-| `-key <путь>` | `node.key` | файл идентичности (ML-DSA); создаётся при отсутствии, `node_id` постоянен между запусками |
+| `-key <путь>` | `node.key` | файл идентичности (ML-DSA + ML-KEM); создаётся при отсутствии, `node_id` постоянен между запусками |
 | `-storage <папка>` | `storage` | зашифрованное хранилище сообщений (ключ из идентичности); `-storage ""` — выключить |
 | `-secure` | выкл | принимать только шифрованные сессии (защита от downgrade-атаки) |
 | `-debug` | выкл | вывод каждого пакета в консоль (`[->] addr ping #7`) |
@@ -33,8 +48,17 @@ cargo build
 
 ## RPC
 
-JSON-RPC 2.0 на `POST http://127.0.0.1:<http-порт>/` — методы `sendMessage`,
-`getPeers` и эхо-заглушка. Подробно с примерами: [RPC.md](RPC.md).
+JSON-RPC 2.0 на `POST http://127.0.0.1:<http-порт>/`:
+
+| Метод | Назначение |
+|-------|-----------|
+| `sendMessage` | отправить сообщение пиру (E2E, офлайн-очередь) |
+| `getPeers` | список активных соединений |
+| `getHistory` | история чата из хранилища |
+| `getOutbox` | очередь недоставленных исходящих |
+| `punchPeer` | инициировать hole punching к пиру |
+
+Подробно с примерами: [RPC.md](RPC.md).
 
 ```bash
 curl -s -X POST http://127.0.0.1:8081/ -d '{"jsonrpc":"2.0","id":1,"method":"getPeers"}'
@@ -63,7 +87,7 @@ async. Вместо миграции смена сети закрыта явно
 ## Разработка
 
 ```bash
-cargo test --workspace    # тесты
+cargo test --workspace    # тесты (100+)
 cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all
 ```
@@ -78,6 +102,13 @@ cargo run -p network --bin uniffi-bindgen -- generate \
 ## Структура
 
 - `core/` (`rize-core`) — состояние цепи, таблица пиров;
-- `security/` (`rize-security`) — идентичность ML-DSA, KEM, шифр сессий;
-- `network/` — протокол, сессии, mesh, RPC, фасад `Node`, UniFFI;
+- `security/` (`rize-security`) — идентичность (ML-DSA + долгоживущий
+  ML-KEM), подписи, шифр сессий, E2E-примитивы;
+- `storage/` (`rize-storage`) — зашифрованный журнал сообщений,
+  история по пирам, очередь исходящих;
+- `network/` — протокол и mesh: `session` (сессии, рукопожатие,
+  keepalive, listener), `gossip` (обход пиров, смена сети), `routing`
+  (маршруты, анонсы), `registry` (реестр сессий), `messages` (E2E,
+  дедуп), `nat` (hole punching), `keystore` (кэш ключей), `http`
+  (JSON-RPC), `node` (фасад `Node`, UniFFI);
 - `src/main.rs` — CLI.
