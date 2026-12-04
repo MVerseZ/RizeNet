@@ -1,6 +1,8 @@
 /target
 .zed
 node.key
+node-*.key
+st-*/
 storage/
 
 # Android

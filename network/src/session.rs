@@ -90,6 +90,12 @@ pub(crate) struct Session {
     /// автомат может перескакивать стадии на быстрых соединениях)
     hs_sent: AtomicBool,
     sync_sent: AtomicBool,
+    /// Сериализует отправку handshake/sync: handshake обязан уйти в
+    /// сокет раньше sync. Флаг hs_sent ставится до подписи ML-DSA
+    /// (миллисекунды на мобильных) — без общего замка тик packet_loop
+    /// успевал отправить sync первым, и пир выводил rx из капсулы
+    /// до того, как увидел наш handshake.
+    hs_sync_lock: Mutex<()>,
     writer: Mutex<TcpStream>,
     crypto: Mutex<Crypto>,
     /// наш внешний адрес, как его видит этот пир (из пакета MyAddr)
@@ -122,6 +128,7 @@ impl Session {
             seq: AtomicU64::new(1),
             hs_sent: AtomicBool::new(false),
             sync_sent: AtomicBool::new(false),
+            hs_sync_lock: Mutex::new(()),
             writer: Mutex::new(stream),
             crypto: Mutex::new(Crypto {
                 kem: rize_security::kem_generate(),
@@ -189,6 +196,12 @@ impl Session {
 
     /// Отправляет handshake (подписанный KEM-ключ) ровно один раз за сессию.
     fn ensure_handshake_sent(&self) -> io::Result<()> {
+        let _guard = self.hs_sync_lock.lock().unwrap();
+        self.send_handshake_locked()
+    }
+
+    /// Тело ensure_handshake_sent под уже взятым hs_sync_lock.
+    fn send_handshake_locked(&self) -> io::Result<()> {
         if self.hs_sent.swap(true, Ordering::Relaxed) {
             return Ok(());
         }
@@ -198,7 +211,13 @@ impl Session {
     }
 
     /// Отправляет sync (с KEM-капсулой, если пир прислал ключ) ровно один раз.
+    /// Handshake гарантированно уходит раньше: пир выводит ключ входящего
+    /// направления из капсулы в sync и после этого не примет открытый
+    /// handshake (а до фикса — принимал его за шифрованный и рвал сессию,
+    /// успев выйти в online без проверки нашей идентичности).
     fn ensure_sync_sent(&self) -> io::Result<()> {
+        let _guard = self.hs_sync_lock.lock().unwrap();
+        self.send_handshake_locked()?;
         if self.sync_sent.swap(true, Ordering::Relaxed) {
             return Ok(());
         }
@@ -500,6 +519,17 @@ fn session_reader(
                 session.ensure_sync_sent()?;
             }
             PacketKind::Sync => {
+                // sync до handshake — нарушение порядка: идентичность пира
+                // ещё не проверена, а из капсулы уже вывелся бы ключ rx.
+                // Наш отправитель handshake первым гарантирует
+                // (hs_sync_lock), так что это либо старый гоночный пир
+                // (переподключится), либо атака.
+                if session.status.get() < STATUS_SYNC {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "sync получен до handshake",
+                    ));
+                }
                 // капсула от пира — восстанавливаем секрет его направления,
                 // им будет шифроваться входящий трафик
                 if let Some(capsule) = packet.kem_capsule() {
@@ -953,5 +983,31 @@ mod tests {
             Ok(0) | Err(_) => {}
             Ok(n) => panic!("ожидался EOF, прочитано {n} байт"),
         }
+    }
+
+    #[test]
+    fn sync_never_precedes_handshake_on_wire() {
+        // регрессия: тик packet_loop мог отправить sync раньше handshake
+        // (флаг hs_sent ставился до медленной подписи ML-DSA) — пир
+        // выводил rx из капсулы и рвал сессию на открытом handshake
+        rize_core::state::init(1);
+        let (s, mut peer_end) = session(1, true);
+
+        // гонка в чистом виде: sync запрошен до handshake
+        s.ensure_sync_sent().unwrap();
+
+        peer_end
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let first = crate::protocol::read_frame(&mut peer_end).unwrap().unwrap();
+        let second = crate::protocol::read_frame(&mut peer_end).unwrap().unwrap();
+        assert_eq!(
+            Packet::decode(&first.payload).unwrap().kind,
+            PacketKind::Handshake
+        );
+        assert_eq!(
+            Packet::decode(&second.payload).unwrap().kind,
+            PacketKind::Sync
+        );
     }
 }
