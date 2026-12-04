@@ -103,6 +103,40 @@ cargo run -p network --bin uniffi-bindgen -- generate \
     --library target/debug/network.dll --language kotlin --out-dir bindings/kotlin
 ```
 
+### Сборка под Android
+
+Нужен Android NDK (r27+, есть в Android Studio: SDK Manager → SDK Tools →
+«NDK (Side by side)»), путь к нему — в переменной `ANDROID_NDK_HOME`:
+
+```bash
+export ANDROID_NDK_HOME="/path/to/android-ndk"   # Windows: setx ANDROID_NDK_HOME "D:\...\android-ndk"
+rustup target add aarch64-linux-android armv7-linux-androideabi \
+    x86_64-linux-android i686-linux-android
+cargo install cargo-ndk
+```
+
+Сборка под все четыре ABI:
+
+```bash
+cargo ndk -t arm64-v8a   build -p network --release
+cargo ndk -t armeabi-v7a build -p network --release
+cargo ndk -t x86_64      build -p network --release
+cargo ndk -t x86         build -p network --release
+```
+
+Готовые библиотеки — `target/<triple>/release/libnetwork.so`:
+
+| ABI | target triple |
+|-----|---------------|
+| `arm64-v8a` | `aarch64-linux-android` |
+| `armeabi-v7a` | `armv7-linux-androideabi` |
+| `x86_64` | `x86_64-linux-android` |
+| `x86` | `i686-linux-android` |
+
+Голый `cargo build --target aarch64-linux-android` не подойдёт: крейты
+с C-кодом (`pqcrypto-internals`) не найдут компилятор — `cargo ndk`
+сам выставляет build-скриптам пути к clang из NDK.
+
 ## Структура
 
 - `core/` (`rize-core`) — состояние цепи, таблица пиров;
